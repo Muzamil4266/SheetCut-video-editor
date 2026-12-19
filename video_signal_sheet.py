@@ -389,47 +389,27 @@ def analyze_keyframe(bgr):
 
 class FaceFinder:
     def __init__(self, script_dir):
-        self.kind = "off"
-        self.yunet = None
-        self.haar = None
-        for cand in sorted(Path(script_dir).glob("face_detection_yunet*.onnx")):
+        cands = sorted(Path(script_dir).glob('face_detection_yunet*.onnx'))
+        if not cands:
+            raise RuntimeError(f'YuNet model not found in {script_dir}. Place face_detection_yunet*.onnx next to video_signal_sheet.py.')
+        last_err = None
+        for cand in cands:
             try:
-                self.yunet = cv2.FaceDetectorYN.create(str(cand), "", (320, 180), score_threshold=0.65, nms_threshold=0.3, top_k=50)
-                self.kind = "yunet"
+                self.yunet = cv2.FaceDetectorYN.create(str(cand), '', (320, 180), score_threshold=0.65, nms_threshold=0.3, top_k=50)
+                self.kind = 'yunet'
                 return
-            except Exception:
-                self.yunet = None
-        try:
-            xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-            casc = cv2.CascadeClassifier(str(xml)) if xml.exists() else None
-            if casc is not None and not casc.empty():
-                self.haar = casc
-                self.kind = "haar"
-        except Exception:
-            self.haar = None
+            except Exception as e:
+                last_err = e
+        raise RuntimeError(f'Failed to load YuNet model: {last_err}')
 
     def detect(self, bgr, gray):
-        """-> (count, cx, cy, h_rel) of the biggest face; (0, nan, nan, nan) when none"""
         h, w = gray.shape
-        try:
-            if self.yunet is not None:
-                self.yunet.setInputSize((w, h))
-                _, faces = self.yunet.detect(bgr)
-                if faces is None or len(faces) == 0:
-                    return 0, np.nan, np.nan, np.nan
-                f = max(faces, key=lambda r: r[2] * r[3])
-                return int(len(faces)), float((f[0] + f[2] / 2) / w), float((f[1] + f[3] / 2) / h), float(f[3] / h)
-            if self.haar is not None:
-                eq = cv2.equalizeHist(gray)
-                faces = self.haar.detectMultiScale(eq, scaleFactor=1.15, minNeighbors=5, minSize=(max(18, int(h * 0.10)), max(18, int(h * 0.10))))
-                if faces is None or len(faces) == 0:
-                    return 0, np.nan, np.nan, np.nan
-                f = max(faces, key=lambda r: r[2] * r[3])
-                return int(len(faces)), float((f[0] + f[2] / 2) / w), float((f[1] + f[3] / 2) / h), float(f[3] / h)
-        except Exception:
-            pass
-        return 0, np.nan, np.nan, np.nan
-
+        self.yunet.setInputSize((w, h))
+        _, faces = self.yunet.detect(bgr)
+        if faces is None or len(faces) == 0:
+            return 0, np.nan, np.nan, np.nan
+        f = max(faces, key=lambda r: r[2] * r[3])
+        return int(len(faces)), float((f[0] + f[2] / 2) / w), float((f[1] + f[3] / 2) / h), float(f[3] / h)
 
 # ----------------------------------------------------------------------------------------------------------------
 # video scan: one ffmpeg pipe, per-frame numbers into arrays, shot boundaries, one best keyframe per shot
