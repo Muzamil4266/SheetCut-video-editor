@@ -1,0 +1,639 @@
+"""
+edit_common.py  -  the ONE shared contract between
+    video_signal_sheet.py  (video -> text sheet)   and
+    render_edit_plan.py    (video + edit plan JSON -> mp4).
+
+Keep the three files in the same folder. Why this file exists: the old two programs each had their own idea of
+time units, field names, rotation, transcript format and plan format, so every AI answer broke one of them.
+Now both programs call the same code for:
+  * probing a video (duration, rotation-aware size, fps, audio)
+  * reading the transcript JSON / JSONL / SRT written by the Penny Notes transcriber (or Whisper)
+  * the edit-plan format (PLAN_SPEC_TEXT is pasted into the sheet header, normalize_plan() reads the AI's answer)
+
+All times everywhere are INTEGER MILLISECONDS of the ORIGINAL video.
+"""
+import json
+import math
+import re
+import subprocess
+from pathlib import Path
+
+SCHEMA = "penny-edit-plan/1"
+
+# ----------------------------------------------------------------------------------------------------------------
+# small helpers
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def fmt_clock(ms, tenth=True):
+    t = max(0.0, float(ms) / 1000.0)
+    h = int(t // 3600)
+    m = int((t % 3600) // 60)
+    s = t % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{s:04.1f}" if tenth else f"{h}:{m:02d}:{int(s):02d}"
+    return f"{m}:{s:04.1f}" if tenth else f"{m}:{int(s):02d}"
+
+
+def _num(v, default=None):
+    try:
+        if isinstance(v, bool):
+            return default
+        x = float(v)
+        if math.isnan(x) or math.isinf(x):
+            return default
+        return x
+    except (TypeError, ValueError):
+        return default
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def _frac(txt):
+    """'30000/1001' -> 29.97 ; '0/0' -> 0"""
+    try:
+        s = str(txt)
+        if "/" in s:
+            a, b = s.split("/", 1)
+            b = float(b)
+            return float(a) / b if b else 0.0
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# ffprobe
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def probe_video(path):
+    """Rotation-aware probe. width/height are the DISPLAY size (what a player shows and what ffmpeg decodes to)."""
+    cmd = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        raise RuntimeError("ffprobe / ffmpeg not found. Install FFmpeg and add its 'bin' folder to PATH.")
+    if res.returncode != 0:
+        raise RuntimeError("ffprobe could not read this file:\n" + res.stderr.strip()[-800:])
+    data = json.loads(res.stdout or "{}")
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    v = next((s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")), None)
+    if v is None:
+        v = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if v is None:
+        raise RuntimeError("No video stream in this file.")
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    w = int(v.get("width") or 0)
+    h = int(v.get("height") or 0)
+    rot = 0
+    try:
+        rot = int(round(float((v.get("tags") or {}).get("rotate", 0))))
+    except Exception:
+        rot = 0
+    for sd in v.get("side_data_list") or []:
+        if "rotation" in sd:
+            try:
+                rot = int(round(float(sd["rotation"])))
+            except Exception:
+                pass
+    rot = rot % 360
+    if rot in (90, 270):
+        w, h = h, w
+
+    fps = _frac(v.get("avg_frame_rate")) or _frac(v.get("r_frame_rate")) or 25.0
+    if fps <= 0 or fps > 240:
+        fps = 25.0
+
+    dur = _num(fmt.get("duration"), 0.0) or _num(v.get("duration"), 0.0) or 0.0
+    if dur <= 0:
+        nb = _num(v.get("nb_frames"), 0.0) or 0.0
+        if nb > 0:
+            dur = nb / fps
+    if dur <= 0 and a is not None:
+        dur = _num(a.get("duration"), 0.0) or 0.0
+    return {
+        "duration_ms": int(round(dur * 1000)),
+        "duration_s": float(dur),
+        "width": w,
+        "height": h,
+        "rotation": rot,
+        "fps": float(fps),
+        "codec": v.get("codec_name", "?"),
+        "pix_fmt": v.get("pix_fmt", "?"),
+        "has_audio": a is not None,
+        "audio_codec": (a or {}).get("codec_name", ""),
+        "audio_rate": int(_num((a or {}).get("sample_rate"), 0) or 0),
+        "size_bytes": int(_num(fmt.get("size"), 0) or 0),
+        "bit_rate": int(_num(fmt.get("bit_rate"), 0) or 0),
+    }
+
+
+def probe_audio(path):
+    """Probe a music / audio file (no video stream needed). -> {duration_ms, codec, sample_rate, title, artist}"""
+    cmd = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        raise RuntimeError("ffprobe / ffmpeg not found. Install FFmpeg and add its 'bin' folder to PATH.")
+    if res.returncode != 0:
+        raise RuntimeError("ffprobe could not read the music file:\n" + res.stderr.strip()[-500:])
+    data = json.loads(res.stdout or "{}")
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    a = next((x for x in streams if x.get("codec_type") == "audio"), None)
+    if a is None:
+        raise RuntimeError("No audio stream in the music file.")
+    dur = _num(fmt.get("duration"), 0.0) or _num(a.get("duration"), 0.0) or 0.0
+    tags = {str(k).lower(): str(v) for k, v in (fmt.get("tags") or {}).items()}
+    return {
+        "duration_ms": int(round(dur * 1000)),
+        "codec": a.get("codec_name", "?"),
+        "sample_rate": int(_num(a.get("sample_rate"), 0) or 0),
+        "title": tags.get("title", "")[:60],
+        "artist": tags.get("artist", "")[:60],
+    }
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# transcript (Penny Notes transcriber JSON / JSONL, Whisper JSON, SRT, VTT)
+# ----------------------------------------------------------------------------------------------------------------
+
+_START_KEYS = ("start_ms", "startMs", "start", "from", "t0", "begin", "source_start", "in")
+_END_KEYS = ("end_ms", "endMs", "end", "to", "t1", "source_end", "out")
+_TEXT_KEYS = ("text", "word", "caption", "sentence", "content", "transcript")
+_LIST_KEYS = ("segments", "selected_clips", "clips", "transcript", "results", "items", "utterances", "chunks", "words")
+
+
+def _first(o, keys):
+    for k in keys:
+        if k in o and o[k] is not None:
+            return k, o[k]
+    return None, None
+
+
+def detect_unit(values, duration_ms, ints_only, hint=None, plan=False):
+    """'ms' or 's'. Penny Notes writes integer ms, Whisper writes float seconds."""
+    if hint in ("ms", "s"):
+        return hint
+    vals = [v for v in values if v is not None]
+    if not vals:
+        return "ms"
+    mx = max(vals)
+    dur_s = duration_ms / 1000.0 if duration_ms else 0.0
+    if dur_s > 0:
+        if mx > dur_s * 1.5:
+            return "ms"  # bigger than the whole video counted in seconds -> must be ms
+        if plan and dur_s >= 5 and mx <= 1000 and not ints_only:
+            return "s"
+        if plan and dur_s >= 5 and mx <= 1000:
+            return "s"  # a plan whose every time is inside the first second (in ms) is really seconds
+        return "ms" if ints_only else "s"
+    return "ms" if (ints_only or mx > 7200) else "s"
+
+
+def _collect_items(data):
+    """-> list of raw dicts from any of the known layouts"""
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        for k in _LIST_KEYS:
+            if isinstance(data.get(k), list):
+                return [x for x in data[k] if isinstance(x, dict)]
+    return []
+
+
+_SRT_T = re.compile(r"(\d+):(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(\d+):(\d{2}):(\d{2})[.,](\d{1,3})")
+
+
+def _parse_srt(raw):
+    out = []
+    blocks = re.split(r"\n\s*\n", raw.replace("\r\n", "\n"))
+    for b in blocks:
+        lines = [l for l in b.split("\n") if l.strip()]
+        for i, l in enumerate(lines):
+            m = _SRT_T.search(l)
+            if m:
+                g = m.groups()
+                s = (int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2])) * 1000 + int(g[3].ljust(3, "0"))
+                e = (int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6])) * 1000 + int(g[7].ljust(3, "0"))
+                txt = " ".join(x.strip() for x in lines[i + 1:] if not x.strip().isdigit()).strip()
+                txt = re.sub(r"<[^>]+>", "", txt)
+                if txt:
+                    out.append({"s": s, "e": e, "text": txt})
+                break
+    return out
+
+
+def load_transcript(path, duration_ms=0, unit="auto"):
+    """-> sorted list of {"s": ms, "e": ms, "text": str, "words": [{"s","e","w"}]?}.  Never raises: returns [] + prints why."""
+    if not path:
+        return []
+    p = Path(path)
+    if not p.exists():
+        print(f"Warning: transcript not found, skipping: {p}")
+        return []
+    raw = p.read_text(encoding="utf-8-sig", errors="replace").strip()
+    if not raw:
+        return []
+    suf = p.suffix.lower()
+    if suf in (".srt", ".vtt"):
+        return sorted(_parse_srt(raw), key=lambda x: x["s"])
+
+    objs = []
+    if suf == ".jsonl" or (raw[0] not in "[{" and "\n" in raw):
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                o = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(o, dict):
+                objs.append(o)
+    else:
+        i = min([x for x in (raw.find("["), raw.find("{")) if x != -1] or [0])
+        try:
+            objs = _collect_items(json.loads(raw[i:]))
+        except json.JSONDecodeError as e:
+            print(f"Warning: transcript is not valid JSON ({e}); skipping.")
+            return []
+
+    rows, starts, ends, ints_only, hint = [], [], [], True, None
+    for o in objs:
+        ks, sv = _first(o, _START_KEYS)
+        ke, ev = _first(o, _END_KEYS)
+        _, tv = _first(o, _TEXT_KEYS)
+        s = _num(sv)
+        e = _num(ev, s)
+        txt = str(tv or "").strip()
+        if s is None or not txt:
+            continue
+        if ks in ("start_ms", "startMs"):
+            hint = "ms"
+        if isinstance(sv, float) and sv != int(sv):
+            ints_only = False
+        rows.append((s, e if e is not None else s, txt, o))
+        starts.append(s)
+        ends.append(e if e is not None else s)
+    if not rows:
+        return []
+    u = detect_unit(starts + ends, duration_ms, ints_only, hint if unit == "auto" else unit)
+    k = 1000.0 if u == "s" else 1.0
+    out = []
+    for s, e, txt, o in rows:
+        s_ms, e_ms = int(round(s * k)), int(round(e * k))
+        if e_ms < s_ms:
+            e_ms = s_ms
+        item = {"s": s_ms, "e": e_ms, "text": txt}
+        ws = o.get("words")
+        if isinstance(ws, list):
+            wl = []
+            for w in ws:
+                if not isinstance(w, dict):
+                    continue
+                ws_, we_ = _num(w.get("start")), _num(w.get("end"))
+                wt = str(w.get("word") or w.get("text") or "").strip()
+                if ws_ is not None and we_ is not None and wt:
+                    wl.append({"s": int(round(ws_ * k)), "e": int(round(we_ * k)), "w": wt})
+            if wl:
+                item["words"] = wl
+        out.append(item)
+    out.sort(key=lambda x: x["s"])
+    return out
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# edit plan: what the AI must write (PLAN_SPEC_TEXT) and how the renderer reads it (normalize_plan)
+# ----------------------------------------------------------------------------------------------------------------
+
+PLAN_SPEC_TEXT = """\
+# HOW TO ANSWER (for the AI that reads this sheet)
+You are the video editor. Read the sheet, follow the user's wishes, answer with ONE JSON object and nothing else
+(no markdown fence, no comments). All times are INTEGER MILLISECONDS of the ORIGINAL video, taken from the sheet.
+Clips play in the order you list them (you may reorder, e.g. hook first). Never invent times outside 0..duration.
+Cut on silence gaps (SIL lines) and speech boundaries (T[..] lines), not in the middle of a word.
+{
+ "schema": "penny-edit-plan/1",
+ "global": {                        // every key optional
+  "resolution": "source",           // "source" | "reel" (1080x1920) | "landscape" (1920x1080) | "square" (1080x1080) | "WxH"
+  "fit": "crop",                    // how a different aspect is filled: "crop" (follows subject) | "fit" (black bars) | "blur_pad" (blurred background)
+  "fps": "source", "crf": 18,       // crf 14-23, lower = better quality
+  "color_grade": "cinematic",       // vivid|warm|cool|cinematic|pop|bw  or {"brightness":0.02,"contrast":1.1,"saturation":1.1,"gamma":1.0}
+  "audio_cleanup": true, "normalize_audio_lufs": -14,
+  "fade_out_end_ms": 800,
+  "captions": {"enabled": true, "style": "pop", "position": "bottom", "max_words": 4},   // style: pop|classic|box|karaoke ; position: bottom|center|top
+  "background_music": {"path": "song.mp3", "volume": 0.14, "duck": true,   // optional; if the sheet has a # MUSIC section use its numbers
+   "start_ms": 0, "loop": true, "fade_in_ms": 1500, "fade_out_ms": 2000,
+   "volume_curve": [{"t_ms": 0, "volume": 0.08}, {"t_ms": 9000, "volume": 0.25}]}  // start_ms = where in the SONG to begin; volume_curve t_ms = time in the OUTPUT video (after your cuts), linear between points, replaces volume
+ },
+ "clips": [
+  {"start": 12340, "end": 18900, "label": "hook",
+   "speed": 1.0,                     // 0.5-4
+   "zoom": {"start": 1.0, "end": 1.08, "x": 0.5, "y": 0.45},   // punch-in, x/y = zoom centre 0..1
+   "crop": {"x": 0.42, "y": 0.5},    // reframe centre 0..1 (use the subj=x,y or face cx of the shot when changing aspect)
+   "color_grade": "warm", "stabilize": false, "denoise_video": false, "sharpen": false, "vignette": false,
+   "rotate_deg": 0,                  // small horizon fix, use the shot's tilt= value negated
+   "audio_cleanup": true, "audio_gain_db": 0, "mute_audio": false,
+   "transition_in": "cut",           // cut | fade_150ms | dip_to_black | flash_100ms
+   "text_overlays": [{"text": "Day 1", "offset_ms": 0, "duration_ms": 2000, "position": "top", "size": 64}],
+   "captions": true}                 // false = no captions on this clip
+ ]
+}
+Music: path = the file name given in the # MUSIC section. Swell the music where the video has no speech, keep it low under speech.
+Rules: keep each clip >= 400 ms; end > start; max 400 clips; leave unused keys out; keep the user's requested total length.
+"""
+
+_ALIASES_START = ("start_ms", "startMs", "start", "source_start", "in", "from", "t0")
+_ALIASES_END = ("end_ms", "endMs", "end", "source_end", "out", "to", "t1")
+
+COLOR_PRESETS = {
+    "vivid": {"contrast": 1.08, "saturation": 1.24, "gamma": 0.98},
+    "warm": {"brightness": 0.01, "contrast": 1.06, "saturation": 1.08, "gamma_r": 0.95, "gamma_b": 1.05},
+    "cool": {"contrast": 1.08, "saturation": 1.05, "gamma_r": 1.05, "gamma_b": 0.95},
+    "cinematic": {"brightness": -0.02, "contrast": 1.15, "saturation": 0.92, "gamma": 1.03},
+    "pop": {"brightness": 0.02, "contrast": 1.12, "saturation": 1.18, "gamma": 0.96},
+    "bw": {"contrast": 1.18, "saturation": 0.0},
+}
+_EQ_LIMITS = {
+    "brightness": (-0.5, 0.5), "contrast": (0.3, 2.5), "saturation": (0.0, 3.0), "gamma": (0.3, 3.0),
+    "gamma_r": (0.3, 3.0), "gamma_g": (0.3, 3.0), "gamma_b": (0.3, 3.0),
+}
+SCENE_PRESETS = {
+    "landscape": {"color_grade": {"brightness": -0.01, "contrast": 1.09, "saturation": 1.12, "gamma": 0.98}, "sharpen": True},
+    "driving": {"color_grade": {"contrast": 1.08, "saturation": 1.05, "gamma": 0.98}, "audio_cleanup": True},
+    "walk": {"stabilize": True},
+    "night": {"color_grade": {"brightness": 0.04, "contrast": 1.06, "gamma": 1.08}, "denoise_video": True},
+    "shock": {"transition_in": "flash_100ms", "zoom": {"start": 1.0, "end": 1.08}},
+}
+_TRANSITIONS = {
+    "cut": "cut", "": "cut", "none": "cut",
+    "fade": "fade_150ms", "fade_150ms": "fade_150ms", "crossfade": "fade_150ms", "dissolve": "fade_150ms",
+    "dip": "dip_to_black", "dip_to_black": "dip_to_black", "fade_black": "dip_to_black",
+    "flash": "flash_100ms", "flash_100ms": "flash_100ms",
+}
+_POSITIONS = {"bottom": "bottom", "b": "bottom", "bottom_center": "bottom", "center": "center", "c": "center", "middle": "center",
+              "top": "top", "t": "top", "top_center": "top"}
+
+
+def normalize_color_grade(g):
+    """str preset name or dict -> clean dict of eq params, or None"""
+    if not g:
+        return None
+    if isinstance(g, str):
+        base = COLOR_PRESETS.get(g.strip().lower())
+        return dict(base) if base else None
+    if isinstance(g, dict):
+        out = {}
+        for k, (lo, hi) in _EQ_LIMITS.items():
+            if k in g:
+                v = _num(g[k])
+                if v is not None:
+                    out[k] = clamp(v, lo, hi)
+        return out or None
+    return None
+
+
+def _norm_resolution(v):
+    s = str(v or "source").strip().lower()
+    if s in ("source", "original", "same", "auto", ""):
+        return "source"
+    named = {"reel": "1080x1920", "vertical": "1080x1920", "9:16": "1080x1920", "story": "1080x1920", "shorts": "1080x1920",
+             "landscape": "1920x1080", "16:9": "1920x1080", "hd": "1280x720", "fhd": "1920x1080", "720p": "1280x720", "1080p": "1920x1080",
+             "square": "1080x1080", "1:1": "1080x1080", "4k": "3840x2160"}
+    if s in named:
+        return named[s]
+    m = re.match(r"^(\d{2,5})\s*[x*:]\s*(\d{2,5})$", s)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        w -= w % 2
+        h -= h % 2
+        if 64 <= w <= 7680 and 64 <= h <= 7680:
+            return f"{w}x{h}"
+    return "source"
+
+
+def _norm_xy(d, default_x=0.5, default_y=0.5):
+    if not isinstance(d, dict):
+        return None
+    x = _num(d.get("x", d.get("cx")), default_x)
+    y = _num(d.get("y", d.get("cy")), default_y)
+    return {"x": clamp(x, 0.0, 1.0), "y": clamp(y, 0.0, 1.0)}
+
+
+def extract_json(text):
+    """first JSON value in a text that may contain chatter / markdown fences around it (AI answers)"""
+    txt = str(text).strip().lstrip("\ufeff")
+    dec = json.JSONDecoder()
+    first_err = None
+    for m in re.finditer(r"[\[{]", txt):
+        try:
+            val, _ = dec.raw_decode(txt[m.start():])
+        except json.JSONDecodeError as e:
+            first_err = first_err or e
+            continue
+        if _plan_list(val):
+            return val
+    if first_err:
+        raise ValueError(f"The plan is not valid JSON ({first_err}). Ask the AI to answer with the JSON only.")
+    raise ValueError("No JSON found in the plan file.")
+
+
+def _plan_list(raw):
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        for k in ("clips", "selected_clips", "segments", "edl", "timeline", "cuts"):
+            if isinstance(raw.get(k), list):
+                return raw[k]
+    return []
+
+
+def normalize_plan(raw, duration_ms):
+    """
+    Accepts the plan the AI wrote (or the Android Auto Video Editor JSON) and returns (plan, warnings).
+    plan = {"global": {...clean...}, "clips": [{"id","start_ms","end_ms", ...clean...}]}
+    Never crashes on a sloppy AI answer: bad clips are dropped / clamped and reported in warnings.
+    """
+    warns = []
+    if isinstance(raw, str):
+        raw = extract_json(raw)
+    items = _plan_list(raw)
+    if not items:
+        raise ValueError("The plan has no clips. Expected {\"clips\": [{\"start\": ms, \"end\": ms}, ...]}.")
+
+    # unit detection over every clip (AI sometimes answers in seconds)
+    vals, ints_only, hint = [], True, None
+    for c in items:
+        if not isinstance(c, dict):
+            continue
+        ks, sv = _first(c, _ALIASES_START)
+        ke, ev = _first(c, _ALIASES_END)
+        if ks in ("start_ms", "startMs"):
+            hint = "ms"
+        for v in (sv, ev):
+            n = _num(v)
+            if n is not None:
+                vals.append(n)
+                if isinstance(v, float) and v != int(v):
+                    ints_only = False
+    unit = detect_unit(vals, duration_ms, ints_only, hint, plan=True)
+    k = 1000.0 if unit == "s" else 1.0
+    if unit == "s":
+        warns.append("Clip times looked like seconds; converted to milliseconds.")
+
+    g_in = {}
+    if isinstance(raw, dict):
+        g_in = raw.get("global") or raw.get("global_effects") or raw.get("settings") or {}
+    g = _normalize_global(g_in if isinstance(g_in, dict) else {}, warns)
+
+    clips = []
+    for idx, c in enumerate(items[:400], start=1):
+        if not isinstance(c, dict):
+            continue
+        ks, sv = _first(c, _ALIASES_START)
+        ke, ev = _first(c, _ALIASES_END)
+        s, e = _num(sv), _num(ev)
+        if s is None or e is None:
+            warns.append(f"Clip {idx}: missing start/end, dropped.")
+            continue
+        s, e = int(round(s * k)), int(round(e * k))
+        if duration_ms > 0:
+            s0, e0 = s, e
+            s, e = max(0, s), min(duration_ms, e)
+            if (s, e) != (s0, e0):
+                warns.append(f"Clip {idx}: {s0}-{e0} clamped to the video length ({s}-{e}).")
+        if e - s < 100:
+            warns.append(f"Clip {idx}: shorter than 100 ms after clamping, dropped.")
+            continue
+        clips.append(_normalize_clip(c, len(clips) + 1, s, e, warns))
+    if not clips:
+        raise ValueError("No usable clips after validation (all clips were empty or outside the video).")
+    return {"schema": SCHEMA, "global": g, "clips": clips}, warns
+
+
+def _normalize_global(g, warns):
+    out = {}
+    out["resolution"] = _norm_resolution(g.get("resolution", g.get("aspect", "source")))
+    fit = str(g.get("fit", "crop")).lower()
+    out["fit"] = fit if fit in ("crop", "fit", "blur_pad") else ("blur_pad" if fit in ("blur", "pad_blur") else "crop")
+    fps = g.get("fps", "source")
+    f = _num(fps)
+    out["fps"] = "source" if (str(fps).lower() == "source" or f is None) else int(clamp(f, 10, 120))
+    out["crf"] = int(clamp(_num(g.get("crf"), 18), 10, 30))
+    out["ffmpeg_preset"] = str(g.get("ffmpeg_preset", "fast")) if str(g.get("ffmpeg_preset", "fast")) in (
+        "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower") else "fast"
+    out["color_grade"] = normalize_color_grade(g.get("color_grade"))
+    out["audio_cleanup"] = bool(g.get("audio_cleanup", False))
+    out["normalize_audio_lufs"] = clamp(_num(g.get("normalize_audio_lufs"), -14.0), -30.0, -5.0)
+    out["fade_out_end_ms"] = int(clamp(_num(g.get("fade_out_end_ms"), 0), 0, 5000))
+    out["output_suffix"] = re.sub(r"[^A-Za-z0-9_.-]", "_", str(g.get("output_suffix", "_edit.mp4"))) or "_edit.mp4"
+    if not out["output_suffix"].lower().endswith(".mp4"):
+        out["output_suffix"] += ".mp4"
+
+    cap = g.get("captions")
+    if cap is True:
+        cap = {"enabled": True}
+    if isinstance(cap, dict) and cap.get("enabled", True):
+        style = str(cap.get("style", "pop")).lower()
+        pos = _POSITIONS.get(str(cap.get("position", "bottom")).lower(), "bottom")
+        out["captions"] = {
+            "enabled": True,
+            "style": style if style in ("pop", "classic", "box", "karaoke") else "pop",
+            "position": pos,
+            "max_words": int(clamp(_num(cap.get("max_words"), 4), 1, 10)),
+            "font": str(cap.get("font", "")).strip()[:60],
+            "font_size": int(clamp(_num(cap.get("font_size"), 0), 0, 400)),
+        }
+    else:
+        out["captions"] = {"enabled": False}
+
+    bg = g.get("background_music")
+    if isinstance(bg, dict):
+        pts = {}
+        for pt in (bg.get("volume_curve") or [])[:24]:
+            if not isinstance(pt, dict):
+                continue
+            t, v = _num(pt.get("t_ms", pt.get("t"))), _num(pt.get("volume", pt.get("v")))
+            if t is not None and v is not None:
+                pts[int(max(0, t))] = clamp(v, 0.0, 2.0)
+        out["background_music"] = {
+            "path": str(bg.get("path", "")).strip(),
+            "volume": clamp(_num(bg.get("volume"), 0.14), 0.0, 2.0),
+            "duck": bool(bg.get("duck", True)),
+            "start_ms": int(max(0, _num(bg.get("start_ms"), 0))),
+            "loop": bool(bg.get("loop", True)),
+            "fade_in_ms": int(clamp(_num(bg.get("fade_in_ms"), 0), 0, 10000)),
+            "fade_out_ms": int(clamp(_num(bg.get("fade_out_ms"), 0), 0, 10000)),  # 0 = default (global fade_out_end_ms, min 0.8 s)
+            "volume_curve": [[t / 1000.0, pts[t]] for t in sorted(pts)],
+        }
+    return out
+
+
+def _normalize_clip(c, cid, s, e, warns):
+    out = {"id": cid, "start_ms": s, "end_ms": e, "label": str(c.get("label", ""))[:60]}
+    preset = str(c.get("scene_preset", "")).strip().lower()
+    merged = {}
+    if preset in SCENE_PRESETS:
+        merged.update(SCENE_PRESETS[preset])
+        out["scene_preset"] = preset
+    elif preset:
+        warns.append(f"Clip {cid}: unknown scene_preset '{preset}' ignored.")
+    merged.update({k: v for k, v in c.items()})
+
+    out["speed"] = clamp(_num(merged.get("speed"), 1.0), 0.25, 4.0)
+    z = merged.get("zoom")
+    if isinstance(z, dict):
+        zs, ze = _num(z.get("start"), 1.0), _num(z.get("end"), 1.0)
+        xy = _norm_xy(z) or {"x": 0.5, "y": 0.5}
+        zs, ze = clamp(zs, 1.0, 2.5), clamp(ze, 1.0, 2.5)
+        if abs(zs - 1.0) > 0.001 or abs(ze - 1.0) > 0.001:
+            out["zoom"] = {"start": zs, "end": ze, "x": xy["x"], "y": xy["y"]}
+    cr = _norm_xy(merged.get("crop"))
+    if cr:
+        out["crop"] = cr
+    out["color_grade"] = normalize_color_grade(merged.get("color_grade"))
+    cb = merged.get("color_balance")
+    if isinstance(cb, dict):
+        allowed = ("rs", "gs", "bs", "rm", "gm", "bm", "rh", "gh", "bh")
+        d = {k: clamp(_num(cb[k], 0.0), -1.0, 1.0) for k in allowed if k in cb and _num(cb[k]) is not None}
+        if d:
+            out["color_balance"] = d
+    for k in ("stabilize", "denoise_video", "sharpen", "vignette", "mute_bgm", "mute_audio"):
+        if merged.get(k):
+            out[k] = True
+    out["rotate_deg"] = clamp(_num(merged.get("rotate_deg"), 0.0), -15.0, 15.0)
+    if "audio_cleanup" in merged:
+        out["audio_cleanup"] = bool(merged.get("audio_cleanup"))
+    out["audio_gain_db"] = clamp(_num(merged.get("audio_gain_db"), 0.0), -30.0, 24.0)
+    tr = str(merged.get("transition_in", "cut")).strip().lower()
+    if tr not in _TRANSITIONS:
+        warns.append(f"Clip {cid}: unknown transition '{tr}' -> cut.")
+    out["transition_in"] = _TRANSITIONS.get(tr, "cut")
+    for k in ("fade_in_ms", "fade_out_ms"):
+        v = _num(merged.get(k))
+        if v is not None and v > 0:
+            out[k] = int(clamp(v, 10, 3000))
+    ovs = []
+    for ov in (merged.get("text_overlays") or [])[:8]:
+        if not isinstance(ov, dict):
+            continue
+        t = str(ov.get("text", "")).strip()
+        if not t:
+            continue
+        ovs.append({
+            "text": t[:200],
+            "offset_ms": int(max(0, _num(ov.get("offset_ms"), 0))),
+            "duration_ms": int(clamp(_num(ov.get("duration_ms"), 2500), 200, 60000)),
+            "position": _POSITIONS.get(str(ov.get("position", ov.get("safe_zone", "bottom"))).lower(), "bottom"),
+            "size": int(clamp(_num(ov.get("size", ov.get("font_size")), 0), 0, 300)),
+        })
+    if ovs:
+        out["text_overlays"] = ovs
+    out["captions"] = bool(merged.get("captions", True))
+    return out
