@@ -122,4 +122,4 @@ Dry-run (check the plan, render nothing):
 
 ## License
 
-MIT (or your choice).
+MIT 
