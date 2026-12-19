@@ -6,6 +6,8 @@ video_signal_sheet.py  (v4)  -  turns ANY video into a text "signal sheet" (< ~1
     (no arguments = file picker window)
 
 Needs:  pip install opencv-python numpy      and FFmpeg (ffmpeg + ffprobe) on PATH.
+Optional: pip install onnxruntime            + det.onnx (or pp-ocrv6_tiny_det.onnx / pp-ocrv5_mobile_det.onnx)
+                                             + mobilenetv3_small.onnx + imagenet_classes.txt
 Keep it in the same folder as edit_common.py.
 
 What is in the sheet (all pure math, no AI, no internet):
@@ -14,7 +16,7 @@ What is in the sheet (all pure math, no AI, no internet):
   events        silence ranges, speech pauses, audio hits, loudness peaks, motion peaks, face-present ranges, tempo
   shots         every shot: cut strength, camera move, light/colour, sharpness, texture, geometry/horizon, palette,
                 subject position (for reframing), faces, audio type, speaking speed, flags (dark/blur/shake/freeze...)
-                + the transcript lines that happen inside that shot
+                + optional keyframe tags (scene / on-screen text) + the transcript lines that happen inside that shot
 Works on: videos with no audio, completely black / blank videos, still images made into video, phone videos with rotation
 metadata, 1-second clips and multi-hour videos (auto sample rate, auto shot merging to stay inside the size cap).
 """
@@ -384,7 +386,60 @@ def analyze_keyframe(bgr):
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# faces: YuNet if face_detection_yunet*.onnx sits next to this script, otherwise OpenCV's built-in Haar cascade (no download)
+# optional keyframe ONNX tagger: on-screen text detection (PP-OCR det) + scene tagging (MobileNetV3-Small)
+# runs ONLY once per shot keyframe inside close_shot()
+# ----------------------------------------------------------------------------------------------------------------
+
+_TAGGER = None
+
+class KeyframeTagger:
+    def __init__(self, base_dir):
+        import onnxruntime as ort
+        base_dir = Path(base_dir)
+        det_fp = base_dir / 'pp-ocrv6_tiny_det.onnx'
+        cls_fp = base_dir / 'mobilenetv3_small.onnx'
+        lbl_fp = base_dir / 'imagenet_classes.txt'
+        for fp in (det_fp, cls_fp, lbl_fp):
+            if not fp.exists():
+                raise FileNotFoundError(f'Required model/label file not found: {fp}')
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 2
+        self.det = ort.InferenceSession(str(det_fp), so, providers=['CPUExecutionProvider'])
+        self.cls = ort.InferenceSession(str(cls_fp), so, providers=['CPUExecutionProvider'])
+        self.labels = [l.strip().lower().replace(' ', '_') for l in lbl_fp.read_text(encoding='utf-8').splitlines() if l.strip()]
+        if not self.labels:
+            raise ValueError(f'Label file is empty: {lbl_fp}')
+
+    def tag(self, bgr):
+        if bgr is None or bgr.size == 0:
+            raise ValueError('Empty frame passed to KeyframeTagger.tag()')
+        out = {}
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        im = cv2.resize(bgr, (320, 192))
+        x = np.transpose((im[:, :, ::-1].astype(np.float32) / 255.0 - mean) / std, (2, 0, 1))[None, ...]
+        mask = self.det.run(None, {self.det.get_inputs()[0].name: x})[0].squeeze() > 0.3
+        if float(mask.mean()) >= 0.004:
+            cy = float(np.where(mask)[0].mean()) / max(1, mask.shape[0])
+            out['txt'] = 'top' if cy < 0.33 else ('bot' if cy > 0.66 else 'mid')
+        im = cv2.resize(bgr, (224, 224))
+        x = np.transpose((im[:, :, ::-1].astype(np.float32) / 255.0 - mean) / std, (2, 0, 1))[None, ...]
+        logits = self.cls.run(None, {self.cls.get_inputs()[0].name: x})[0].squeeze()
+        probs = np.exp(logits - logits.max()); probs /= probs.sum()
+        tags = []
+        for idx in np.argsort(probs)[::-1][:2]:
+            if probs[idx] < 0.15 and tags: continue
+            tags.append(self.labels[idx].split(',')[0][:14])
+        if tags: out['scene'] = ','.join(tags)
+        return out
+
+def tag_keyframe(bgr):
+    if _TAGGER is None:
+        raise RuntimeError('KeyframeTagger was not initialized.')
+    return _TAGGER.tag(bgr)
+
+# ----------------------------------------------------------------------------------------------------------------
+# faces: YuNet if face_detection_yunet*.onnx sits next to this script, otherwise raises
 # ----------------------------------------------------------------------------------------------------------------
 
 class FaceFinder:
@@ -410,6 +465,7 @@ class FaceFinder:
             return 0, np.nan, np.nan, np.nan
         f = max(faces, key=lambda r: r[2] * r[3])
         return int(len(faces)), float((f[0] + f[2] / 2) / w), float((f[1] + f[3] / 2) / h), float(f[3] / h)
+
 
 # ----------------------------------------------------------------------------------------------------------------
 # video scan: one ffmpeg pipe, per-frame numbers into arrays, shot boundaries, one best keyframe per shot
@@ -448,10 +504,8 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
         s = cur
         s["end_i"] = end_i
         bgr = s.pop("best_bgr")
-        try:
-            s["kf"] = analyze_keyframe(bgr)
-        except Exception:
-            s["kf"] = analyze_keyframe(np.zeros((ph, pw, 3), np.uint8))
+        s["kf"] = analyze_keyframe(bgr)
+        s["kf"].update(tag_keyframe(bgr))
         s.pop("best_score", None)
         shots.append(s)
 
@@ -797,7 +851,7 @@ def _merge_runs(labels, min_len, max_runs):
 
 
 def scan_music(path, video_meta, vA, quiet=False):
-    """-> '# MUSIC ...' text block (never more than MUSIC_MAX_KB) or '' when the file cannot be used. Never raises."""
+    """-> '# MUSIC ...' text block (never more than MUSIC_MAX_KB) or raises when the file cannot be used."""
     try:
         mi = probe_audio(path)
         A = scan_audio(path, True, quiet=True)
@@ -1117,7 +1171,7 @@ def speech_for(shot, items, mode):
 LEGEND = (
     "# LEGEND\n"
     "Shot line: Sxxx|m:ss.s-m:ss.s|ms0-ms1|cut=<strength 0-1>[,F=flags]|cam=<move>,st=<steadiness 0-1>,act=<subject motion L/M/H>,mc=<motion start/mid/end>\n"
-    "  |look=<BLK/DRK/MID/BRT>/l<luma 0-255> c<contrast> s<saturation> t<W warm/C cool/N> sh<sharpness> tx=<SMTH/RECT/RGHT/MOD/FLAT> v=<SKY/TOPB/BOTB/EV> ui=<screen-UI amount> sk=<skin%> fc=<busiest third L/C/R>/sf=<calmest edge T/B/L/R = caption-safe>\n"
+    "  |look=<BLK/DRK/MID/BRT>/l<luma 0-255> c<contrast> s<saturation> t<W warm/C cool/N> sh<sharpness> tx=<SMTH/RECT/RGHT/MOD/FLAT> v=<SKY/TOPB/BOTB/EV> ui=<screen-UI amount> sk=<skin%> fc=<busiest third L/C/R>/sf=<calmest edge T/B/L/R = caption-safe> [sc=<scene tags>] [txt=<top/mid/bot on-screen text>]\n"
     "  |G=lp:<GRID/CONV/HORZ/MIX/NONE>,hz=<horizon 0=top..1=bottom>,vp=(x,y),tilt=<deg, fix with rotate_deg = -tilt>\n"
     "  |D=p<parallax>,foe=<OUT=moving forward/IN/N>,b<moving blobs>|SIG=<WALK/DRV/SHOCK/PAN/ZOOM/SMTH/HND/STAT>|PAL=<top colours %>|LAY=<zone:colour/texture(area%)>\n"
     "  |SUBJ=x,y,<face/motion/edge> (0..1, use as crop.x / zoom.x) |FC=<faces>@x,y,h%|A=<VOX/MUS/WIND/NOISE/AMB/QUIET/DEAD>,<dB>,pk,sil<silent%>,h=<audio hit times>|WPM=<words/min>\n"
@@ -1271,6 +1325,10 @@ def shot_line(s, lab, level, wpm):
     if level == 0 or kf["skin"] >= 5:
         look.append(f"sk={kf['skin']}%")
     look.append(f"fc={kf['focus']}/sf={kf['safe']}")
+    if kf.get("scene"):
+        look.append("sc=" + kf["scene"])
+    if kf.get("txt"):
+        look.append("txt=" + kf["txt"])
     parts = [f"{s['tag']}|{st}-{en}|{s['start_ms']}-{s['end_ms']}|{cut}{fl}", cam, "look=" + " ".join(look)]
     if level <= 1:
         g = [f"lp:{kf['lp']}"]
@@ -1498,7 +1556,10 @@ def main():
             raise FileNotFoundError(f"Music file not found: {mp}")
         probe_audio(mp)
     sfps = args.sample_fps if args.sample_fps > 0 else auto_sample_fps(meta["duration_s"])
-    faces = FaceFinder(Path(__file__).resolve().parent)
+    global _TAGGER
+    script_dir = Path(__file__).resolve().parent
+    faces = FaceFinder(script_dir)
+    _TAGGER = KeyframeTagger(script_dir)
     arrs, base, dt_ms = scan_video(vp, meta, sfps, args.threshold, args.min_shot, args.max_shot, faces)
     print()
     A = scan_audio(vp, meta["has_audio"])
