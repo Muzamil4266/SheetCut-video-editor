@@ -370,10 +370,6 @@ def encode_clip(video, clip, g, ctx, is_last, next_is_dip, tmp, seg_path, transc
     variants = []
     zm = "scale"
     variants.append((zm, bool(ass_name)))
-    if clip.get("zoom"):
-        variants.append(("zoompan", bool(ass_name)))
-    if ass_name:
-        variants.append(("scale" if not clip.get("zoom") else "zoompan", False))
     last_err = None
     for zoom_mode, use_subs in variants:
         graph, out_dur = build_clip_graph(clip, g, ctx, is_last, next_is_dip, zoom_mode, use_subs, ass_name)
@@ -537,12 +533,14 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             return base + ["-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af", norm,
                            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_path)]
 
-        try:
-            run_ff(final_cmd(meta["has_audio"]), "final mux", cwd=str(tmp))
-        except FFError:
-            # loudnorm cannot measure a track that is digital silence (blank video / no sound): redo without it
-            print("      loudness normalisation skipped (silent audio).")
-            run_ff(final_cmd(False), "final mux (no loudnorm)", cwd=str(tmp))
+        use_norm = bool(meta["has_audio"])
+        if use_norm and not bgm_path:
+            vd = subprocess.run(["ffmpeg", "-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt", "-vn", "-af", "volumedetect", "-f", "null", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", cwd=str(tmp))
+            m = re.search(r"max_volume:\s*(-inf|-?\d+(?:\.\d+)?)\s*dB", vd.stderr or "")
+            if m and (m.group(1) == "-inf" or float(m.group(1)) < -60.0):
+                print(f"      loudness normalisation skipped (confirmed silent audio, peak {m.group(1)} dB).")
+                use_norm = False
+        run_ff(final_cmd(use_norm), "final mux", cwd=str(tmp))
     finally:
         if keep_tmp:
             print("temp kept:", tmp)
