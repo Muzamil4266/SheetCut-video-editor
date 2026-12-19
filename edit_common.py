@@ -317,7 +317,7 @@ PLAN_SPEC_TEXT = """\
 You are the video editor. Read the sheet, follow the user's wishes, answer with ONE JSON object and nothing else
 (no markdown fence, no comments). All times are INTEGER MILLISECONDS of the ORIGINAL video, taken from the sheet.
 Clips play in the order you list them (you may reorder, e.g. hook first). Never invent times outside 0..duration.
-Cut on silence gaps (SIL lines) and speech boundaries (T[..] lines), not in the middle of a word.
+Cut on silence gaps (SIL lines) and speech boundaries (T lines / PAUSE list), not in the middle of a word.
 {
  "schema": "penny-edit-plan/1",
  "global": {                        // every key optional
@@ -346,6 +346,22 @@ Cut on silence gaps (SIL lines) and speech boundaries (T[..] lines), not in the 
  ]
 }
 Music: path = the file name given in the # MUSIC section. Swell the music where the video has no speech, keep it low under speech.
+MUSIC FOR THE WHOLE VIDEO: the song may be much shorter than the video (3 min song, 1 h video). Do NOT just start it once and let it
+repeat blindly, and do NOT score only the first minutes. Walk through the WHOLE video shot by shot and give background_music a
+"segments" list that covers it from first to last second, changing the music wherever the scene, mood, energy or visuals change:
+   "segments": [
+    {"video_start_ms": 0,     "video_end_ms": 95000,  "song_start_ms": 0,      "label": "calm intro"},
+    {"video_start_ms": 95000, "video_end_ms": 240000, "song_start_ms": 61000,  "song_end_ms": 83000, "gain": 1.0, "crossfade_ms": 800, "label": "chase, loud part of the song, repeated"},
+    {"video_start_ms": 240000,"video_end_ms": 610000, "song_start_ms": 0,      "gain": 0.7, "crossfade_ms": 2500, "label": "quiet walk"}
+   ]
+ - video_start_ms/video_end_ms = time in the ORIGINAL video (they are mapped through your cuts for you). Use out_start_ms/out_end_ms instead
+   only if you prefer time in the OUTPUT video. Segments in order, no overlap; a gap is filled by the previous segment, the last one runs to the end.
+ - song_start_ms = where in the SONG this segment begins (use a beat/section start from the # MUSIC block). song_end_ms is optional: if you
+   give it, that song region (e.g. one chorus or whole bars) repeats until the segment ends; if you leave it out, the song plays to its end
+   and then starts over from 0. Pick a different song region for each new scene or mood: quiet sections under dialogue / calm shots,
+   loud sections for action, drops on big visual changes. Cutting hard (crossfade_ms 0-200) at a scene change is fine; use 1000-3000 for smooth mood changes.
+ - gain 0-2 (relative to background_music.volume), crossfade_ms 0-6000 (blend with the previous segment), loop true|false.
+ - Re-using the same song region in several far-apart segments is fine. Aim for one segment per scene / mood change, not one per shot (max 80).
 Rules: keep each clip >= 400 ms; end > start; max 400 clips; leave unused keys out; keep the user's requested total length.
 """
 
@@ -437,11 +453,24 @@ def extract_json(text):
         except json.JSONDecodeError as e:
             first_err = first_err or e
             continue
-        if _plan_list(val):
+        if _plan_list(unwrap_plan(val)):
             return val
     if first_err:
         raise ValueError(f"The plan is not valid JSON ({first_err}). Ask the AI to answer with the JSON only.")
     raise ValueError("No JSON found in the plan file.")
+
+
+def unwrap_plan(raw):
+    """AI sometimes nests the plan: {"plan": {...}} / {"edit_plan": {...}} / {"result": {...}}"""
+    for _ in range(3):
+        if isinstance(raw, dict) and not _plan_list(raw):
+            inner = next((raw[k] for k in ("plan", "edit_plan", "editPlan", "result", "edit", "output", "response") if isinstance(raw.get(k), (dict, list))), None)
+            if inner is None:
+                break
+            raw = inner
+        else:
+            break
+    return raw
 
 
 def _plan_list(raw):
@@ -463,6 +492,7 @@ def normalize_plan(raw, duration_ms):
     warns = []
     if isinstance(raw, str):
         raw = extract_json(raw)
+    raw = unwrap_plan(raw)
     items = _plan_list(raw)
     if not items:
         raise ValueError("The plan has no clips. Expected {\"clips\": [{\"start\": ms, \"end\": ms}, ...]}.")
@@ -572,6 +602,26 @@ def _normalize_global(g, warns):
             "fade_out_ms": int(clamp(_num(bg.get("fade_out_ms"), 0), 0, 10000)),  # 0 = default (global fade_out_end_ms, min 0.8 s)
             "volume_curve": [[t / 1000.0, pts[t]] for t in sorted(pts)],
         }
+        segs = []
+        for si, sg in enumerate((bg.get("segments") or bg.get("music_segments") or [])[:80], start=1):
+            if not isinstance(sg, dict):
+                continue
+            d = {
+                "label": str(sg.get("label", ""))[:40],
+                "gain": clamp(_num(sg.get("gain", sg.get("volume")), 1.0), 0.0, 2.0),
+                "crossfade_ms": int(clamp(_num(sg.get("crossfade_ms"), 1000), 0, 6000)),
+                "loop": bool(sg.get("loop", True)),
+            }
+            for k in ("video_start_ms", "video_end_ms", "out_start_ms", "out_end_ms", "song_start_ms", "song_end_ms"):
+                v = _num(sg.get(k))
+                if v is not None:
+                    d[k] = int(max(0, v))
+            if "video_start_ms" not in d and "out_start_ms" not in d:
+                warns.append(f"Music segment {si}: no video_start_ms / out_start_ms, dropped.")
+                continue
+            segs.append(d)
+        if segs:
+            out["background_music"]["segments"] = segs
     return out
 
 
@@ -636,4 +686,78 @@ def _normalize_clip(c, cid, s, e, warns):
     if ovs:
         out["text_overlays"] = ovs
     out["captions"] = bool(merged.get("captions", True))
+    return out
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# music segments: where in the OUTPUT video each piece of the song plays, and which part of the song it plays
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _src_to_out_start(t, clips):
+    best, cur = None, 0.0
+    for c in clips:
+        if c["end_ms"] > t:
+            pos = cur + max(0.0, t - c["start_ms"]) / c["speed"]
+            best = pos if best is None else min(best, pos)
+        cur += (c["end_ms"] - c["start_ms"]) / c["speed"]
+    return cur if best is None else best
+
+
+def _src_to_out_end(t, clips):
+    best, cur = 0.0, 0.0
+    for c in clips:
+        if c["start_ms"] < t:
+            best = max(best, cur + (min(t, c["end_ms"]) - c["start_ms"]) / c["speed"])
+        cur += (c["end_ms"] - c["start_ms"]) / c["speed"]
+    return best
+
+
+def resolve_music_segments(segs, clips, total_ms, song_ms, default_song_start=0, warns=None):
+    """
+    segs (normalized) -> list of {"a","b" (output ms, contiguous, cover a..total), "song_a","song_b","loop_whole",
+    "gain","xf","loop","label"}.  Gaps are filled by extending the previous segment, the last segment runs to the end of the video.
+    """
+    warns = warns if warns is not None else []
+    total_ms = float(total_ms)
+    song_ms = max(1000, int(song_ms))
+    rows = []
+    for i, s in enumerate(segs, 1):
+        if "out_start_ms" in s:
+            a = float(s["out_start_ms"])
+            b = float(s["out_end_ms"]) if "out_end_ms" in s else None
+        else:
+            a = _src_to_out_start(s["video_start_ms"], clips)
+            b = _src_to_out_end(s["video_end_ms"], clips) if "video_end_ms" in s else None
+        rows.append([a, b, s, i])
+    rows.sort(key=lambda r: r[0])
+    out = []
+    for k, (a, b, s, i) in enumerate(rows):
+        nxt = rows[k + 1][0] if k + 1 < len(rows) else total_ms
+        if k == len(rows) - 1:
+            if b is not None and b < total_ms - 1000:
+                warns.append(f"Music segment {i}: ended before the video ended, extended to the end.")
+            b = total_ms
+        elif b is None or b > nxt or b < nxt - 1:
+            if b is not None and b > nxt:
+                warns.append(f"Music segment {i}: overlapped the next one, cut at the next start.")
+            b = nxt  # gap -> previous segment continues
+        a = clamp(a, 0.0, total_ms)
+        b = clamp(b, 0.0, total_ms)
+        if out:
+            a = max(a, out[-1]["b"])  # strictly after the previous one (crossfade handles the blend)
+        if b - a < 300:
+            warns.append(f"Music segment {i}: shorter than 300 ms after mapping to the output, dropped.")
+            continue
+        ss = int(clamp(s.get("song_start_ms", default_song_start if not out else 0), 0, song_ms - 500))
+        if "song_end_ms" in s:
+            se = int(clamp(s["song_end_ms"], ss + 500, song_ms))
+            whole = False
+        else:
+            se, whole = song_ms, True
+        out.append({"a": a, "b": b, "song_a": ss, "song_b": se, "loop_whole": whole, "gain": s["gain"],
+                    "xf": s["crossfade_ms"], "loop": s["loop"], "label": s["label"]})
+    # a first segment that starts late is allowed (music enters later), but gaps inside were already filled above
+    for k in range(1, len(out)):
+        out[k - 1]["b"] = out[k]["a"]
     return out

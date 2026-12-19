@@ -29,7 +29,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
-from edit_common import fmt_clock, load_transcript, normalize_plan, probe_video
+from edit_common import fmt_clock, load_transcript, normalize_plan, probe_audio, probe_video, resolve_music_segments
 
 VERSION = "v4"
 
@@ -80,6 +80,68 @@ def music_volume_expr(vol, curve):
         t1, v1 = curve[i]
         expr = f"if(lt(t,{t1:.3f}),{v0:.3f}+({v1 - v0:.3f})*(t-{t0:.3f})/{t1 - t0:.3f},{expr})"
     return f"if(lt(t,{curve[0][0]:.3f}),{curve[0][1]:.3f},{expr})"
+
+
+def build_music_bed(song, segs, total_s, tmp):
+    """
+    Plays the song as a SCORE: every segment = one region of the song placed on the output timeline (looped if the segment is longer
+    than the region, cross-faded into its neighbours).  -> one stereo 48 kHz wav as long as the finished video.
+    """
+    tmp = Path(tmp)
+    units = {}
+
+    def unit(a_ms, b_ms):
+        b_ms = max(int(a_ms) + 100, int(b_ms))  # never a zero / negative length
+        key = (a_ms, b_ms)
+        if key not in units:
+            p = tmp / f"mu_{len(units):03d}.wav"
+            run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{a_ms / 1000.0:.3f}", "-t", f"{(b_ms - a_ms) / 1000.0:.3f}",
+                    "-i", str(song), "-vn", "-ar", "48000", "-ac", "2", str(p)], "music region")
+            units[key] = p.name
+        return units[key]
+
+    placed = []
+    for i, sg in enumerate(segs):
+        xp = min(sg["xf"], (sg["b"] - sg["a"]) / 2.0) if i > 0 else 0.0
+        nx = segs[i + 1] if i + 1 < len(segs) else None
+        xn = min(nx["xf"], (nx["b"] - nx["a"]) / 2.0, (sg["b"] - sg["a"]) / 2.0) if nx else 0.0
+        t0 = max(0.0, sg["a"] - xp / 2.0) / 1000.0
+        t1 = (sg["b"] + xn / 2.0) / 1000.0
+        L = max(0.1, t1 - t0)
+        fi = max(xp / 1000.0, 0.015 if i > 0 else 0.0)
+        fo = max(xn / 1000.0, 0.015)
+        head = unit(sg["song_a"], sg["song_b"])
+        region_s = (sg["song_b"] - sg["song_a"]) / 1000.0
+        # constant-power fades (qsin): a cross-faded pair of different music keeps the same loudness instead of dipping
+        fx = (f"volume={sg['gain']:.3f},afade=t=in:st=0:d={fi:.3f}:curve=qsin,"
+              f"afade=t=out:st={max(0.0, L - fo):.3f}:d={fo:.3f}:curve=qsin")
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", head]
+        if sg["loop"] and L > region_s + 0.01:
+            if sg["loop_whole"]:
+                again = unit(0, sg["song_b"])  # song reached its end -> start again from the top
+                loop_s = sg["song_b"] / 1000.0
+                reps = int(math.ceil((L - region_s) / max(0.5, loop_s))) + 1  # finite repeat count: same result on every FFmpeg version
+                cmd += ["-stream_loop", str(reps), "-i", again, "-filter_complex", f"[0:a][1:a]concat=n=2:v=0:a=1,{fx}[o]", "-map", "[o]"]
+            else:
+                reps = int(math.ceil(L / max(0.5, region_s))) + 1
+                cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stream_loop", str(reps), "-i", head, "-af", fx]
+        else:
+            cmd += ["-af", fx]
+        name = f"mseg_{i + 1:03d}.wav"
+        cmd += ["-t", f"{L:.3f}", "-ar", "48000", "-ac", "2", name]
+        run_ff(cmd, f"music segment {i + 1}", cwd=str(tmp))
+        placed.append((name, int(round(t0 * 1000))))
+
+    ins, chains = [], []
+    for k, (name, delay) in enumerate(placed):
+        ins += ["-i", name]
+        chains.append(f"[{k}:a]adelay={delay}|{delay}[m{k}]")
+    mix = "".join(f"[m{k}]" for k in range(len(placed)))
+    fc = ";".join(chains) + f";{mix}amix=inputs={len(placed)}:normalize=0:duration=longest,apad,atrim=end={total_s:.3f}[o]"
+    bed = tmp / "music_bed.wav"
+    run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + ins + ["-filter_complex", fc, "-map", "[o]", "-ar", "48000", "-ac", "2", str(bed.name)],
+           "music bed", cwd=str(tmp))
+    return bed
 
 
 def eq_filter(grade):
@@ -457,11 +519,20 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
         warns.append("Plan asks for background music but no file was given. Pass --music FILE.")
 
     total_out = sum((c["end_ms"] - c["start_ms"]) / 1000.0 / c["speed"] for c in clips)
+    music_segs = []
+    if bgm_path and bgm.get("segments"):
+        song_ms = probe_audio(bgm_path)["duration_ms"]
+        music_segs = resolve_music_segments(bgm["segments"], clips, total_out * 1000.0, song_ms, bgm.get("start_ms", 0), warns)
     print(f"\nVideo : {video.name}  {meta['width']}x{meta['height']} {meta['fps']:.2f}fps {fmt_clock(meta['duration_ms'], False)}  audio={'yes' if meta['has_audio'] else 'no'}")
     print(f"Output: {W}x{H} {fps:.2f}fps crf{g['crf']} fit={g['fit']}  clips={len(clips)}  length~{fmt_clock(total_out * 1000, False)}")
     if bgm_path:
         print(f"Music : {Path(bgm_path).name}  start={bgm.get('start_ms', 0)}ms vol={bgm.get('volume', 0.14):.2f} duck={'yes' if bgm.get('duck', True) else 'no'} "
               f"loop={'yes' if bgm.get('loop', True) else 'no'} curve={len(bgm.get('volume_curve') or [])} pts")
+    if music_segs:
+        print(f"Music plan: {len(music_segs)} segment(s) over the whole video (song {fmt_clock(song_ms, False)})")
+        for k, m in enumerate(music_segs, 1):
+            rep = "" if not m["loop"] else ("  (song restarts from 0:00 when it ends)" if m["loop_whole"] else "  (region repeats)")
+            print(f"  m{k:>2}  video {fmt_clock(m['a'])}-{fmt_clock(m['b'])}  <-  song {fmt_clock(m['song_a'])}-{fmt_clock(m['song_b'])}  gain {m['gain']:.2f}  xfade {m['xf']}ms{rep}  {m['label']}")
     for w in warns:
         print("  warning:", w)
     print()
@@ -497,14 +568,25 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             eta = el / frac - el if frac > 0.02 else 0
             print(f"[{i + 1}/{len(clips)}] clip {clip['id']} done  ({frac * 100:.0f}%, ETA {int(eta // 60)}m{int(eta % 60):02d}s)")
 
+        if music_segs:
+            print("[music] building the music track from the plan ...")
+            bgm_path = build_music_bed(bgm_path, music_segs, cursor, tmp)  # whole-video bed: already positioned, looped and cross-faded
+            bgm = dict(bgm, start_ms=0, loop=False)
+            bgm_path = str(Path(bgm_path).resolve())
+
         (tmp / "list.txt").write_text("".join(f"file '{s.name}'\n" for s in segs), encoding="utf-8")
         total = cursor
         lufs = g["normalize_audio_lufs"]
         print("[final] joining clips + audio ...")
 
-        def final_cmd(use_norm):
+        def final_cmd(use_norm, measure=False, measured=None):
             norm = f"loudnorm=I={lufs}:TP=-1.5:LRA=11" if use_norm else "anull"
-            base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", "list.txt"]
+            if use_norm and measured:  # second pass: apply the measured values linearly = no pumping on long edits
+                norm += (f":measured_I={measured['input_i']}:measured_LRA={measured['input_lra']}:measured_TP={measured['input_tp']}"
+                         f":measured_thresh={measured['input_thresh']}:offset={measured['target_offset']}:linear=true")
+            if use_norm and measure:
+                norm += ":print_format=json"
+            base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info" if measure else "error", "-f", "concat", "-safe", "0", "-i", "list.txt"]
             if bgm_path:
                 vol = float(bgm.get("volume", 0.14))
                 base_expr = music_volume_expr(vol, bgm.get("volume_curve"))
@@ -528,19 +610,36 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
                 else:
                     fc += f"[vo][bgm]amix=inputs=2:normalize=0:duration=first,{norm}[aout]"
                 loop = ["-stream_loop", "-1"] if bgm.get("loop", True) else []
+                if measure:
+                    return base + loop + ["-i", str(bgm_path), "-filter_complex", fc, "-map", "[aout]", "-f", "null", "-"]
                 return base + loop + ["-i", str(bgm_path), "-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]",
                                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_path)]
+            if measure:
+                return base + ["-map", "0:a:0", "-af", norm, "-f", "null", "-"]
             return base + ["-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af", norm,
                            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_path)]
 
-        use_norm = bool(meta["has_audio"])
+        use_norm = bool(meta["has_audio"]) or bool(bgm_path)  # music-only videos get levelled too
         if use_norm and not bgm_path:
             vd = subprocess.run(["ffmpeg", "-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt", "-vn", "-af", "volumedetect", "-f", "null", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", cwd=str(tmp))
             m = re.search(r"max_volume:\s*(-inf|-?\d+(?:\.\d+)?)\s*dB", vd.stderr or "")
             if m and (m.group(1) == "-inf" or float(m.group(1)) < -60.0):
                 print(f"      loudness normalisation skipped (confirmed silent audio, peak {m.group(1)} dB).")
                 use_norm = False
-        run_ff(final_cmd(use_norm), "final mux", cwd=str(tmp))
+        measured = None
+        if use_norm:
+            try:  # two-pass loudness: measure the finished mix first, then apply with linear=true
+                mres = run_ff(final_cmd(True, measure=True), "loudness measure", cwd=str(tmp))
+                jm = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", mres.stderr or "")
+                if jm:
+                    cand = json.loads(jm[-1])
+                    if all(k in cand for k in ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset")) and \
+                            all(str(cand[k]).lstrip("-").replace(".", "", 1).isdigit() for k in ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset")):
+                        measured = cand
+                        print(f"      loudness measured: {cand['input_i']} LUFS -> target {lufs} (two-pass)")
+            except Exception as ex:
+                print(f"      loudness measure skipped ({str(ex)[:80]}), using single pass.")
+        run_ff(final_cmd(use_norm, measured=measured), "final mux", cwd=str(tmp))
     finally:
         if keep_tmp:
             print("temp kept:", tmp)

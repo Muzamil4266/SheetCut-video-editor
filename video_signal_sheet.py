@@ -2,7 +2,7 @@
 """
 video_signal_sheet.py  (v4)  -  turns ANY video into a text "signal sheet" (< ~195 KB) that an AI can read like it watched the video.
 
-    python video_signal_sheet.py VIDEO [TRANSCRIPT] [--music SONG.mp3] [--max-kb 195] [--save-json]
+    python video_signal_sheet.py VIDEO [TRANSCRIPT] [--music SONG.mp3] [--max-chars 100000] [--save-json]
     (no arguments = file picker window)
 
 Needs:  pip install opencv-python numpy      and FFmpeg (ffmpeg + ffprobe) on PATH.
@@ -21,6 +21,7 @@ Works on: videos with no audio, completely black / blank videos, still images ma
 metadata, 1-second clips and multi-hour videos (auto sample rate, auto shot merging to stay inside the size cap).
 """
 import argparse
+import bisect
 import heapq
 import json
 import math
@@ -53,6 +54,17 @@ def trim_utf8(text, max_bytes):
     if max_bytes <= 3:
         return raw[:max(0, max_bytes)].decode("utf-8", errors="ignore")
     return raw[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
+
+
+def trim_chars(text, max_chars):
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max(0, max_chars)]
+    cut = text.rfind("\n", 0, max_chars - 3)
+    if cut > max_chars // 2:
+        return text[:cut] + "\n..."
+    return text[: max_chars - 3].rstrip() + "..."
 
 
 def blen(s):
@@ -428,7 +440,7 @@ class KeyframeTagger:
         probs = np.exp(logits - logits.max()); probs /= probs.sum()
         tags = []
         for idx in np.argsort(probs)[::-1][:2]:
-            if probs[idx] < 0.15 and tags: continue
+            if probs[idx] < 0.25: continue
             tags.append(self.labels[idx].split(',')[0][:14])
         if tags: out['scene'] = ','.join(tags)
         return out
@@ -869,7 +881,10 @@ def scan_music(path, video_meta, vA, quiet=False):
     L = [f"# MUSIC (optional background track, analysed on its own; every ms below is a position in the SONG, not the video)",
          f"FILE: {name} | duration={dur_ms}ms ({fmt_clock(dur_ms, False)}) | {mi['codec']} {mi['sample_rate']}Hz{tag}",
          f"USE: plan.global.background_music = {{\"path\": \"{name}\", ...}}. start_ms = where in the SONG to begin. "
-         f"volume_curve t_ms = time in the OUTPUT video (after your cuts)."]
+         f"volume_curve t_ms = time in the OUTPUT video (after your cuts).",
+         f"SCORE THE WHOLE VIDEO: use background_music.segments (see HOW TO ANSWER) so the song follows the scenes from the first to the last second of the video. "
+         f"The song may be shorter than the video: re-use / repeat song regions, jump to another section when scene, mood or energy changes, hard-cut or crossfade as the picture needs. "
+         f"Do not score only the opening and let the rest repeat blindly."]
     if A["dead"]:
         L.append("AUDIO: the song is digital silence. Do not use it.")
         return "\n".join(L) + "\n"
@@ -958,8 +973,14 @@ def scan_music(path, video_meta, vA, quiet=False):
     # volume help: how loud the song is next to the video's own sound
     if video_meta["duration_ms"] > 0:
         vd, sd = video_meta["duration_ms"], dur_ms
-        L.append("FIT: " + (f"song is {fmt_clock(sd - vd, False)} longer than the video: choose start_ms, loop not needed." if sd >= vd
-                            else f"song is {fmt_clock(vd - sd, False)} shorter than the video: loop true (default) repeats it."))
+        L.append("FIT: " + (f"song is {fmt_clock(sd - vd, False)} longer than the video: it can play through, but still pick song regions per scene with segments."
+                            if sd >= vd else
+                            f"song is {fmt_clock(vd - sd, False)} shorter than the video (video is {vd / max(1, sd):.1f}x the song): it must be re-used "
+                            f"~{int(math.ceil(vd / max(1, sd)))} times. Build segments that cover the video's WHOLE length; for each scene / mood change pick a fitting song region "
+                            f"(quiet region for calm or dialogue, LOUD region for action, PEAK_WINDOW for big moments) instead of repeating one stretch."))
+        if tp:
+            L.append(f"LOOP_POINTS: a repeated song_start_ms..song_end_ms region loops cleanly when it is whole bars (1 bar = {period * 4:.0f}ms, 2 bars = {period * 8:.0f}ms, 4 bars = {period * 16:.0f}ms) and starts on a beat (beat n = {tp['beat0_ms']} + n*{period:.0f}ms). "
+                     f"SECTION_STARTS_ON_BEAT above are good song_start_ms values.")
     if vA is not None and not vA["dead"]:
         def vol(gap):
             return float(min(2.0, max(0.01, 10.0 ** ((vA["p90_db"] - gap - p90) / 20.0))))
@@ -1154,6 +1175,8 @@ def speech_for(shot, items, mode):
         return sp
     out, prev = [], None
     for it in sp:
+        if it["e"] - it["s"] < 20:
+            continue
         n = norm_text(it["text"])
         if not n or n == prev:
             continue
@@ -1175,7 +1198,7 @@ LEGEND = (
     "  |G=lp:<GRID/CONV/HORZ/MIX/NONE>,hz=<horizon 0=top..1=bottom>,vp=(x,y),tilt=<deg, fix with rotate_deg = -tilt>\n"
     "  |D=p<parallax>,foe=<OUT=moving forward/IN/N>,b<moving blobs>|SIG=<WALK/DRV/SHOCK/PAN/ZOOM/SMTH/HND/STAT>|PAL=<top colours %>|LAY=<zone:colour/texture(area%)>\n"
     "  |SUBJ=x,y,<face/motion/edge> (0..1, use as crop.x / zoom.x) |FC=<faces>@x,y,h%|A=<VOX/MUS/WIND/NOISE/AMB/QUIET/DEAD>,<dB>,pk,sil<silent%>,h=<audio hit times>|WPM=<words/min>\n"
-    "  '  T[ms0-ms1] text' lines = what is said inside that shot (ms of the original video).\n"
+    "  '  Tms0-ms1 text' lines = what is said inside that shot (ms of the original video). Sentences with only a short pause between them are joined into ONE line, so every line boundary is a real pause = safe cut point. '...' = long speech cut short to fit, '~N more lines omitted' = lines dropped to fit (the time range is still covered).\n"
     "Flags: BLK black, DRK dark, BLWN blown highlights, CRSH crushed blacks, FRZ frozen picture, BLUR soft, SHK shaky, FDIN/FDOUT fade in/out.\n"
     "EVENTS: SIL=silent ranges (safe cut points) | PAUSE=speech gaps | HIT=sharp audio onsets | PEAK=loudest moments | MOT=motion peaks | FACE=ranges with a face.\n"
     "OVERVIEW rows: one character per time bucket, ' .:-=+*#%@' = low..high.\n"
@@ -1245,7 +1268,7 @@ def top_peaks(values, step_ms, k, min_gap_ms, higher=True):
     return sorted(i * step_ms for i in chosen)
 
 
-def build_events(meta, arrs, A, speech, faces_kind, min_sil_ms, hit_k, level):
+def build_events(meta, arrs, A, speech, faces_kind, min_sil_ms, hit_k, level, ev_cap=600):
     L = []
     dur = meta["duration_ms"]
     if A is not None and A["dead"]:
@@ -1257,21 +1280,27 @@ def build_events(meta, arrs, A, speech, faces_kind, min_sil_ms, hit_k, level):
             L.append(f"TEMPO: ~{tp['bpm']}bpm conf={tp['conf']} beat0={tp['beat0_ms']}ms (cut on beats = beat0 + n*{60000 / tp['bpm']:.0f}ms)")
         sil = silence_ranges(A, min_sil_ms)
         if sil:
-            L.append(f"SIL(>={min_sil_ms}ms, {len(sil)}): " + " ".join(f"{a}-{b}" for a, b in sil))
+            tot = len(sil)
+            if tot > ev_cap:  # keep the longest silences (best cut points), still in time order
+                sil = sorted(sorted(sil, key=lambda r: r[0] - r[1])[:ev_cap])
+            L.append(f"SIL(>={min_sil_ms}ms, {tot}" + (f", longest {len(sil)} shown" if tot > len(sil) else "") + "): " + " ".join(f"{a}-{b}" for a, b in sil))
         if level <= 1:
-            pk = top_peaks(A["db"], A["step_ms"], max(8, hit_k // 2), 1500)
+            pk = top_peaks(A["db"], A["step_ms"], min(ev_cap, max(8, hit_k // 2)), 1500)
             if pk:
                 L.append("PEAK: " + " ".join(str(t) for t in pk))
         if level <= 0 and A["on_t"]:
-            idx = sorted(range(len(A["on_t"])), key=lambda i: -A["on_s"][i])[:hit_k]
+            idx = sorted(range(len(A["on_t"])), key=lambda i: -A["on_s"][i])[:min(hit_k, ev_cap)]
             L.append(f"HIT({len(idx)} strongest): " + " ".join(str(A["on_t"][i]) for i in sorted(idx)))
     if speech:
         gaps = []
         for a, b in zip(speech, speech[1:]):
             if b["s"] - a["e"] >= 450:
-                gaps.append(f"{a['e']}-{b['s']}")
+                gaps.append((b["s"] - a["e"], a["e"], f"{a['e']}-{b['s']}"))
         if gaps:
-            L.append(f"PAUSE(>=450ms, {len(gaps)}): " + " ".join(gaps))
+            tot = len(gaps)
+            if tot > ev_cap:  # keep the longest pauses
+                gaps = sorted(sorted(gaps, key=lambda g: -g[0])[:ev_cap], key=lambda g: g[1])
+            L.append(f"PAUSE(>=450ms, {tot}" + (f", longest {len(gaps)} shown" if tot > len(gaps) else "") + "): " + " ".join(g[2] for g in gaps))
         first, last = speech[0], speech[-1]
         L.append(f"SPEECH: first word at {first['s']}ms, last ends {last['e']}ms, {len(speech)} segments")
     if level <= 1:
@@ -1282,8 +1311,9 @@ def build_events(meta, arrs, A, speech, faces_kind, min_sil_ms, hit_k, level):
             mp = top_peaks(m, step, 8, 3000)
             L.append("MOT: " + " ".join(str(int(t[min(len(t) - 1, int(p / step))])) for p in mp))
     if faces_kind != "off" and level <= 1:
-        fn = np.nan_to_num(arrs["fn"])
-        t = arrs["t"]
+        valid = ~np.isnan(arrs["fn"])
+        fn = arrs["fn"][valid]
+        t = arrs["t"][valid]
         rng, start = [], None
         for i in range(len(fn)):
             if fn[i] > 0 and start is None:
@@ -1293,8 +1323,8 @@ def build_events(meta, arrs, A, speech, faces_kind, min_sil_ms, hit_k, level):
                 if end - start >= 1000:
                     rng.append(f"{start}-{end}")
                 start = None
-        if rng:
-            L.append(f"FACE({faces_kind}, {len(rng)} ranges): " + " ".join(rng[:120]))
+        if rng and level <= 1:
+            L.append(f"FACE({faces_kind}, {len(rng)} ranges): " + " ".join(rng[:min(120, ev_cap)]))
         else:
             L.append(f"FACE({faces_kind}): none found")
     return "# EVENTS (ms of the original video)\n" + "\n".join(L) + "\n"
@@ -1306,6 +1336,17 @@ def shot_line(s, lab, level, wpm):
     en = fmt_clock(s["end_ms"])
     cut = "cont" if s["cont"] else ("start" if s["idx0"] else f"cut={s['cut']:.2f}")
     fl = f",F={','.join(lab['flags'])}" if lab["flags"] else ""
+    if level >= 3:  # minimal line for very long videos: keeps every decision-relevant number, drops the fine look tags
+        sx, sy, src = subject_xy(a, kf)
+        parts = [f"{s['tag']}|{st}-{en}|{s['start_ms']}-{s['end_ms']}|{cut}{fl}", f"{a['cam']},act={a['act']}",
+                 f"{lab['bright']}/l{int(round(a['luma']))} tx={kf['tex']}", f"SUBJ={sx:.2f},{sy:.2f},{src}"]
+        if a["face_pct"] > 0 and not math.isnan(a["face_cx"]):
+            parts.append(f"FC={a['face_n']}@{a['face_cx']:.2f},{a['face_cy']:.2f},h{int(round(a['face_h'] * 100))}%")
+        au = s["audio"]
+        parts.append("A=NONE" if au["type"] == "NONE" else f"A={au['type']},{au['mean_db']}dB")
+        if wpm:
+            parts.append(f"WPM={wpm}")
+        return "|".join(parts)
     cam = f"{a['cam']},st={a['stab']:.2f},act={a['act']},mc={a['curve']}"
     if level == 0:
         cam += f",sp={a['cam_speed']:.1f},pk@{fmt_clock(a['peak_ms'])}"
@@ -1325,7 +1366,7 @@ def shot_line(s, lab, level, wpm):
     if level == 0 or kf["skin"] >= 5:
         look.append(f"sk={kf['skin']}%")
     look.append(f"fc={kf['focus']}/sf={kf['safe']}")
-    if kf.get("scene"):
+    if kf.get("scene") and level <= 1:
         look.append("sc=" + kf["scene"])
     if kf.get("txt"):
         look.append("txt=" + kf["txt"])
@@ -1341,7 +1382,8 @@ def shot_line(s, lab, level, wpm):
         parts.append("G=" + ",".join(g))
         parts.append(f"D=p{a['par']:.2f},foe={a['foe']},b{a['blobs']}")
         parts.append("SIG=" + a["sig"] + (f"/{a['peak_hz']:.1f}Hz" if a["sig"] == "WALK" else ""))
-        parts.append("PAL=" + kf["pal"])
+        if level <= 1:
+            parts.append("PAL=" + kf["pal"])
         if level == 0:
             parts.append("LAY=" + kf["layout"])
     sx, sy, src = subject_xy(a, kf)
@@ -1365,14 +1407,14 @@ def shot_line(s, lab, level, wpm):
     return "|".join(parts)
 
 
-def header_text(video_path, meta, n_shots, n_base, faces_kind, tier, max_kb, has_tr, has_music=False):
+def header_text(video_path, meta, n_shots, n_base, faces_kind, tier, max_chars, has_tr, has_music=False, note=""):
     dur = fmt_clock(meta["duration_ms"], False)
     return (
-        f"# VIDEO SIGNAL SHEET {VERSION} | cap={int(max_kb)}KB | detail-tier={tier} | shots={n_shots}/{n_base}\n"
+        f"# VIDEO SIGNAL SHEET {VERSION} | cap={int(max_chars)}chars | detail-tier={tier} | shots={n_shots}/{n_base}\n"
         f"File: {Path(video_path).name} | duration={meta['duration_ms']}ms ({dur}) | {meta['width']}x{meta['height']} "
         f"({'portrait' if meta['height'] > meta['width'] else 'landscape' if meta['width'] > meta['height'] else 'square'}) "
         f"{meta['fps']:.2f}fps {meta['codec']} | audio={'yes' if meta['has_audio'] else 'NO'} | transcript={'yes' if has_tr else 'no'} | music={'yes' if has_music else 'no'} | faces={faces_kind}\n"
-        + ("-" * 72) + "\n" + PLAN_SPEC_TEXT + ("-" * 72) + "\n" + LEGEND + ("-" * 72) + "\n"
+        + (note + "\n" if note else "") + ("-" * 72) + "\n" + PLAN_SPEC_TEXT + ("-" * 72) + "\n" + LEGEND + ("-" * 72) + "\n"
     )
 
 
@@ -1436,67 +1478,160 @@ def compose_shots(base, groups, arrs, A, sample_fps, face_ok):
     return shots
 
 
-def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps, max_kb, min_sil_ms, music_txt=""):
-    cap = int(max_kb * 1024)
+def speech_runs(sp, gap):
+    """join sentences separated by <= gap ms into one run -> [[start_ms, end_ms, text], ...] (a run boundary is always a real pause)"""
+    runs = []
+    for it in sorted(sp, key=lambda x: x["s"]):
+        t = " ".join(str(it["text"]).split())
+        if not t:
+            continue
+        if runs and it["s"] - runs[-1][1] <= gap:
+            runs[-1][1] = max(runs[-1][1], it["e"])
+            runs[-1][2] += " " + t
+        else:
+            runs.append([it["s"], it["e"], t])
+    return runs
+
+
+def run_line(r, text=None):
+    return f"  T{r[0]}-{r[1]} {r[2] if text is None else text}"
+
+
+def _cut(t, n):
+    return t if len(t) <= n else t[:n].rstrip() + "..."
+
+
+def fit_runs(runs, budget):
+    """-> list of lines for one shot that fits ~budget chars: shorten long runs first, then drop evenly spaced runs (time stays covered)"""
+    full = [run_line(r) for r in runs]
+    if budget is None or not runs or sum(len(x) + 1 for x in full) <= budget:
+        return full
+    for n in (220, 160, 120, 90, 64, 46, 34, 24):
+        lines = [run_line(r, _cut(r[2], n)) for r in runs]
+        if sum(len(x) + 1 for x in lines) <= budget:
+            return lines
+    lines = [run_line(r, _cut(r[2], 24)) for r in runs]
+    avg = sum(len(x) + 1 for x in lines) / float(len(lines))
+    k = int(max(1, min(len(lines), (budget - 28) // avg)))
+    keep = sorted({int(j * len(lines) / k) for j in range(k)})
+    out = [lines[j] for j in keep]
+    if len(lines) > len(out):
+        out.append(f"  ~{len(lines) - len(out)} more lines omitted")
+    return out
+
+
+def allot(raws, total, floor=70):
+    """water-filling: small shots keep all their speech, big ones share what is left"""
+    n = len(raws)
+    if total is None or total >= sum(raws):
+        return [None] * n
+    out, rem, left = [0] * n, float(total), n
+    for i in sorted(range(n), key=lambda q: raws[q]):
+        b = max(floor, min(raws[i], rem / max(1, left)))
+        out[i] = int(b)
+        rem -= b
+        left -= 1
+    return out
+
+
+def trim_music(txt, cap):
+    if not txt or len(txt) <= cap:
+        return txt
+    lines = [l for l in txt.split("\n") if not l.startswith("  ")]  # drop the loudness PROFILE rows first
+    t = "\n".join(lines)
+    return t if len(t) <= cap else trim_chars(t, cap) + "\n"
+
+
+def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps, max_chars, min_sil_ms, music_txt=""):
+    """
+    Builds the sheet and GUARANTEES len(text) <= max_chars for any video length.
+    1) try fixed detail tiers with every shot and the whole transcript;
+    2) if none fits, bisect one 'fit scale' s in 0..1 that shrinks everything together: number of shots (weakest cuts merged first),
+       share of speech text kept (spread over the whole video), event list sizes, music block. Largest s that fits wins.
+    """
+    cap = int(max_chars)
     face_ok = faces_kind != "off"
-    sharps_all = np.array([nmean(arrs["sharp"][b["start_i"]:b["end_i"]]) for b in base])
     has_tr = bool(speech)
     dur_s = max(1.0, meta["duration_ms"] / 1000.0)
-    bucket_ms = 2000 if dur_s <= 600 else (5000 if dur_s <= 3600 else (10000 if dur_s <= 10800 else 20000))
+    bucket_ms = 2000
+    for b in (2000, 5000, 10000, 20000, 30000, 60000, 120000, 300000, 600000):
+        bucket_ms = b
+        if dur_s * 1000.0 / b <= 720:
+            break
     overview = build_overview(meta, arrs, A, speech, bucket_ms)
+    sp_sorted = sorted(speech, key=lambda x: (x["s"] + x["e"]) // 2)
+    mids = [(x["s"] + x["e"]) // 2 for x in sp_sorted]
+    n_base = len(base)
+    shot_cache = {}
+    ev_cache = {}
 
-    def build(groups, level, sp_mode, sp_budget=None, ev_level=0):
-        shots = compose_shots(base, groups, arrs, A, sample_fps, face_ok)
+    def get_shots(n_groups):
+        if n_groups not in shot_cache:
+            groups = [[i] for i in range(n_base)] if n_groups >= n_base else merge_down(base, n_groups)
+            shot_cache[n_groups] = compose_shots(base, groups, arrs, A, sample_fps, face_ok)
+        return shot_cache[n_groups]
+
+    def sp_slice(s):
+        return sp_sorted[bisect.bisect_left(mids, s["start_ms"]):bisect.bisect_left(mids, s["end_ms"])]
+
+    def build(n_groups, level, sp_mode, run_gap, ev_level, sp_scale, ev_cap, music_cap, fit_note=False):
+        shots = get_shots(n_groups)
         sh = np.array([s["agg"]["sharp"] for s in shots])
         med, p25, p75 = float(np.median(sh)), float(np.percentile(sh, 25)), float(np.percentile(sh, 75))
-        lines, sp_texts = [], []
+        labs, wpms, runs_l = [], [], []
         for s in shots:
-            lab = label_shot(s, med, p25, p75)
-            sp = speech_for(s, speech, sp_mode) if has_tr else []
+            labs.append(label_shot(s, med, p25, p75))
+            sp = speech_for(s, sp_slice(s), sp_mode) if has_tr else []
             words = sum(count_words(x["text"]) for x in sp)
             span_min = max(1e-3, (s["end_ms"] - s["start_ms"]) / 60000.0)
-            wpm = int(round(words / span_min)) if words >= 4 and (s["end_ms"] - s["start_ms"]) >= 3000 else 0
-            lines.append(shot_line(s, lab, level, wpm))
-            sp_texts.append(sp)
-        hit_k = max(10, min(300, int(dur_s / 4)))
-        events = build_events(meta, arrs, A, speech, faces_kind, min_sil_ms, hit_k, ev_level)
+            wpms.append(int(round(words / span_min)) if words >= 4 and (s["end_ms"] - s["start_ms"]) >= 3000 else 0)
+            runs_l.append(speech_runs(sp, run_gap))
+        raws = [sum(len(run_line(r)) + 1 for r in rr) for rr in runs_l]
+        budgets = allot(raws, None if sp_scale >= 1.0 else int(sp_scale * sum(raws)))
         blocks = []
-        for ln, sp in zip(lines, sp_texts):
-            if sp:
-                if sp_budget is None:
-                    tl = "\n".join(f"  T[{x['s']}-{x['e']}] {x['text']}" for x in sp)
-                else:
-                    tl = "\n".join(f"  T[{x['s']}-{x['e']}] {trim_utf8(x['text'], sp_budget)}" for x in sp)
-                blocks.append(ln + "\n" + tl)
-            else:
-                blocks.append(ln)
-        head = header_text(video_path, meta, len(shots), len(base), faces_kind, f"L{level}/{sp_mode}/E{ev_level}" + (f"/T{sp_budget}" if sp_budget else ""), max_kb, has_tr, bool(music_txt))
-        return head + overview + events + music_txt + "# SHOTS\n" + "\n".join(blocks) + "\n", len(shots)
+        for s, lab, wpm, rr, bud in zip(shots, labs, wpms, runs_l, budgets):
+            ln = shot_line(s, lab, level, wpm)
+            tl = fit_runs(rr, bud)
+            blocks.append(ln + ("\n" + "\n".join(tl) if tl else ""))
+        hit_k = max(10, min(300, int(dur_s / 4)))
+        ek = (ev_level, ev_cap, hit_k)
+        if ek not in ev_cache:
+            ev_cache[ek] = build_events(meta, arrs, A, speech, faces_kind, min_sil_ms, hit_k, ev_level, ev_cap)
+        mt = trim_music(music_txt, music_cap)
+        note = ""
+        if fit_note:
+            note = (f"AUTO-FIT: this video is long, so the sheet was fitted into {cap} chars and still covers the WHOLE video: shots merged to {len(shots)} of {n_base} "
+                    f"(weakest cuts merged first), speech kept at ~{int(min(1.0, sp_scale) * 100)}% (long speech shortened with '...', some lines marked '~N more lines omitted'), "
+                    f"event lists keep their longest items. Plan across the full length; cut at PAUSE / SIL / T-line boundaries.")
+        head = header_text(video_path, meta, len(shots), n_base, faces_kind, f"L{level}/{sp_mode}/g{run_gap}/E{ev_level}" + (f"/fit{sp_scale:.2f}" if fit_note else ""),
+                           cap, has_tr, bool(music_txt), note)
+        return head + overview + ev_cache[ek] + mt + "# SHOTS\n" + "\n".join(blocks) + "\n", len(shots)
 
-    all_groups = [[i] for i in range(len(base))]
-    attempts = [(0, "full", None, 0), (1, "dedupe", None, 0), (2, "clean", None, 1), (2, "clean", None, 2)]
-    for lvl, spm, spb, evl in attempts:
-        txt, ns = build(all_groups, lvl, spm, spb, evl)
-        if blen(txt) <= cap:
+    # 1) fixed tiers: every shot, whole transcript
+    for lvl, spm, gap, evl in [(0, "full", 400, 0), (1, "dedupe", 400, 0), (2, "clean", 400, 1), (2, "clean", 900, 2), (3, "clean", 900, 2)]:
+        txt, ns = build(n_base, lvl, spm, gap, evl, 1.0, 600, 10240)
+        if len(txt) <= cap:
             return txt, ns, f"L{lvl}"
-    # still too big: merge the weakest shot boundaries (time coverage stays 100 %), speech text is kept whole
-    n = len(base)
-    for frac in (0.8, 0.65, 0.5, 0.4, 0.3, 0.22, 0.15, 0.1, 0.07, 0.05):
-        tgt = max(8, int(n * frac))
-        groups = merge_down(base, tgt)
-        txt, ns = build(groups, 2, "clean", None, 2)
-        if blen(txt) <= cap:
-            return txt, ns, "merged"
-        if tgt <= 8:
-            break
-    # last resort: shorten the transcript text inside each segment (never drops a time range)
-    groups = merge_down(base, max(8, int(n * 0.1)))
-    for spb in (400, 240, 160, 110, 80, 56, 40, 28, 20):
-        txt, ns = build(groups, 2, "clean", spb, 2)
-        if blen(txt) <= cap:
-            return txt, ns, f"merged+trim{spb}"
-    txt = trim_utf8(txt, cap)
-    return txt, ns, "hard-trim"
+
+    # 2) shrink everything together; bisect the largest scale that fits
+    floor_n = min(n_base, 10)
+
+    def attempt(sc):
+        n_t = int(round(floor_n + (n_base - floor_n) * sc))
+        return build(n_t, 2 if sc >= 0.6 else 3, "clean", 900 if sc >= 0.35 else 2000, 2, sc, int(8 + 592 * sc), int(1500 + 8740 * sc), True)
+
+    best, ns = attempt(0.0)
+    if len(best) > cap:  # only reachable with an absurdly small cap
+        return trim_chars(best, cap), ns, "hard-trim"
+    lo, hi = 0.0, 1.0
+    for _ in range(11):
+        mid = (lo + hi) / 2.0
+        txt, n2 = attempt(mid)
+        if len(txt) <= cap:
+            best, ns, lo = txt, n2, mid
+        else:
+            hi = mid
+    return best, ns, f"auto-fit s={lo:.2f}"
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -1518,7 +1653,34 @@ def pick_files_gui():
     return v, (t or None), (m or None)
 
 
+REQUIRED_FILES = ("pp-ocrv6_tiny_det.onnx", "mobilenetv3_small.onnx", "imagenet_classes.txt")
+
+
+def check_requirements(script_dir):
+    """No fallbacks: every model file and library must exist, otherwise stop here and list ALL of them."""
+    import importlib
+    import shutil
+    d = Path(script_dir)
+    problems = []
+    for name in REQUIRED_FILES:
+        if not (d / name).exists():
+            problems.append(f"missing file: {d / name}")
+    if not sorted(d.glob("face_detection_yunet*.onnx")):
+        problems.append(f"missing file: {d / 'face_detection_yunet*.onnx'}  (e.g. face_detection_yunet_2023mar.onnx)")
+    for mod, pip in (("cv2", "opencv-python"), ("numpy", "numpy"), ("onnxruntime", "onnxruntime")):
+        try:
+            importlib.import_module(mod)
+        except Exception as ex:
+            problems.append(f"missing python package '{mod}' ({str(ex)[:80]}): pip install {pip}")
+    for exe in ("ffmpeg", "ffprobe"):
+        if shutil.which(exe) is None:
+            problems.append(f"'{exe}' not found on PATH: install FFmpeg and add its bin folder to PATH")
+    if problems:
+        sys.exit("CANNOT START - required files / dependencies are missing:\n  - " + "\n  - ".join(problems))
+
+
 def main():
+    check_requirements(Path(__file__).resolve().parent)
     ap = argparse.ArgumentParser(description=f"Video signal sheet {VERSION}")
     ap.add_argument("video", nargs="?")
     ap.add_argument("transcript", nargs="?")
@@ -1529,7 +1691,7 @@ def main():
     ap.add_argument("--min-silence-ms", type=int, default=0, help="0 = automatic (350 ms, longer for very long videos)")
     ap.add_argument("--music", default=None, help="optional song: adds a # MUSIC block (max 10 KB) to the sheet")
     ap.add_argument("--transcript-unit", choices=["auto", "ms", "s"], default="auto")
-    ap.add_argument("--max-kb", type=float, default=195.0)
+    ap.add_argument("--max-chars", type=int, default=100000, help="hard ceiling for the sheet size; any video length is auto-fitted under it")
     ap.add_argument("--out", default="", help="output .txt path (default: next to the video)")
     ap.add_argument("--save-json", action="store_true")
     args = ap.parse_args()
@@ -1576,10 +1738,10 @@ def main():
             print(f"      music block: {len(music_txt.encode('utf-8')) / 1024:.1f} KB (cap {MUSIC_MAX_KB:.0f} KB)")
         else:
             raise FileNotFoundError(f"Music file not found: {mp}")
-    txt, kept, tier = render_sheet(vp, meta, base, arrs, A, speech, faces.kind, sfps, args.max_kb, min_sil, music_txt)
+    txt, kept, tier = render_sheet(vp, meta, base, arrs, A, speech, faces.kind, sfps, args.max_chars, min_sil, music_txt)
     out = Path(args.out) if args.out else vp.with_name(vp.stem + "_sheet.txt")
     out.write_text(txt, encoding="utf-8")
-    print(f"\nDone: {out}\n  {len(txt.encode('utf-8')) / 1024:.1f} KB (cap {args.max_kb:.0f} KB) | shots {kept}/{len(base)} | {tier}")
+    print(f"\nDone: {out}\n  {len(txt)} chars (cap {args.max_chars}) | shots {kept}/{len(base)} | {tier}")
     print("  Paste the whole file into your AI, then tell it how you want the video edited.")
     if music_txt:
         print(f"  Render with the same song:  python render_edit_plan.py VIDEO PLAN.json --music \"{mp}\"")
