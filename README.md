@@ -4,7 +4,7 @@
 like it watched the video. You paste the sheet into any AI, describe the edit you want,
 and SheetCut renders the AI's **edit plan** into a finished MP4.
 
-    video.mp4 ──► SheetCut Sheet ──► sheet.txt ──► AI ──► plan.json ──► SheetCut Render ──► final.mp4
+    video.mp4 ──► video_signal_sheet.py ──► sheet.txt ──► AI ──► plan.json ──► render_edit_plan.py ──► final.mp4
 
 All the heavy lifting is pure math + FFmpeg — no AI inside the tools, no internet needed.
 The AI only makes the creative editing decisions; the renderer does the actual editing.
@@ -14,7 +14,7 @@ The AI only makes the creative editing decisions; the renderer does the actual e
 ## How it works (3 steps)
 
 ### 1. Make the sheet
-    python sheetcut_sheet.py VIDEO.mp4 [TRANSCRIPT.json] [--music SONG.mp3]
+    python video_signal_sheet.py VIDEO.mp4 [TRANSCRIPT.json] [--music SONG.mp3]
 
 Produces `VIDEO_sheet.txt` (< ~195 KB) describing the video:
 - **shots** — cut strength, camera move, steadiness, subject motion
@@ -36,7 +36,7 @@ always knows what to write. Sloppy answers (seconds vs ms, markdown fences, miss
 are repaired with warnings, never crashes.
 
 ### 3. Render
-    python sheetcut_render.py VIDEO.mp4 plan.json [--transcript T.json] [--music SONG.mp3]
+    python render_edit_plan.py VIDEO.mp4 plan.json [--transcript T.json] [--music SONG.mp3]
 
 Outputs `VIDEO_edit.mp4`.
 
@@ -84,9 +84,9 @@ Outputs `VIDEO_edit.mp4`.
 
 | File | Job |
 |---|---|
-| `sheetcut_sheet.py` (was `video_signal_sheet.py`) | video → text signal sheet |
-| `sheetcut_render.py` (was `render_edit_plan.py`) | video + plan → finished MP4 |
-| `sheetcut_common.py` (was `edit_common.py`) | shared contract: probe, transcript, plan format |
+| `video_signal_sheet.py` | video → text signal sheet |
+| `render_edit_plan.py` | video + plan → finished MP4 |
+| `edit_common.py` | shared contract: probe, transcript, plan format |
 
 Keep all three in the **same folder**.
 
@@ -95,18 +95,18 @@ Keep all three in the **same folder**.
 ## Quick start
 
     # 1. make the sheet
-    python sheetcut_sheet.py video.mp4 transcript.json --music song.mp3
+    python video_signal_sheet.py video.mp4 transcript.json --music song.mp3
 
     # 2. paste sheet.txt into your AI, describe the edit, save the answer as plan.json
 
     # 3. render
-    python sheetcut_render.py video.mp4 plan.json --transcript transcript.json --music song.mp3
+    python render_edit_plan.py video.mp4 plan.json --transcript transcript.json --music song.mp3
 
 No arguments = a file picker window opens (GUI mode).
 
 Dry-run (check the plan, render nothing):
 
-    python sheetcut_render.py video.mp4 plan.json --dry-run
+    python render_edit_plan.py video.mp4 plan.json --dry-run
 
 ---
 
@@ -122,4 +122,4 @@ Dry-run (check the plan, render nothing):
 
 ## License
 
-MIT 
+MIT (or your choice).
