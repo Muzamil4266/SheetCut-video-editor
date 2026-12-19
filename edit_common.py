@@ -235,17 +235,18 @@ def load_transcript(path, duration_ms=0, unit="auto"):
         return []
     p = Path(path)
     if not p.exists():
-        print(f"Warning: transcript not found, skipping: {p}")
-        return []
+        raise FileNotFoundError(f"Transcript not found: {p}")
     raw = p.read_text(encoding="utf-8-sig", errors="replace").strip()
     if not raw:
-        return []
+        raise ValueError(f"Transcript file is empty: {p}")
     suf = p.suffix.lower()
     if suf in (".srt", ".vtt"):
-        return sorted(_parse_srt(raw), key=lambda x: x["s"])
+        sr = sorted(_parse_srt(raw), key=lambda x: x["s"])
+        if not sr: raise ValueError(f"Transcript SRT/VTT has no valid entries: {p}")
+        return sr
 
     objs = []
-    if suf == ".jsonl" or (raw[0] not in "[{" and "\n" in raw):
+    if suf == ".jsonl":
         for line in raw.splitlines():
             line = line.strip()
             if not line:
@@ -261,8 +262,7 @@ def load_transcript(path, duration_ms=0, unit="auto"):
         try:
             objs = _collect_items(json.loads(raw[i:]))
         except json.JSONDecodeError as e:
-            print(f"Warning: transcript is not valid JSON ({e}); skipping.")
-            return []
+            raise ValueError(f"Transcript is not valid JSON ({e}): {p}") from e
 
     rows, starts, ends, ints_only, hint = [], [], [], True, None
     for o in objs:
@@ -282,7 +282,7 @@ def load_transcript(path, duration_ms=0, unit="auto"):
         starts.append(s)
         ends.append(e if e is not None else s)
     if not rows:
-        return []
+        raise ValueError(f"Transcript has no valid timestamped entries: {p}")
     u = detect_unit(starts + ends, duration_ms, ints_only, hint if unit == "auto" else unit)
     k = 1000.0 if u == "s" else 1.0
     out = []

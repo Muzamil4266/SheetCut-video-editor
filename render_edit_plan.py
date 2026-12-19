@@ -452,7 +452,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             cand = next((t for t in tries if t.exists()), tries[0] if tries else cand)
         bgm_path = cand.resolve() if cand.exists() else None
         if not bgm_path:
-            warns.append(f"Background music file not found: {cand}")
+            raise FileNotFoundError(f"Background music file not found: {cand}")
     elif bgm:
         warns.append("Plan asks for background music but no file was given. Pass --music FILE.")
 

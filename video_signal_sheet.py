@@ -802,11 +802,9 @@ def scan_music(path, video_meta, vA, quiet=False):
         mi = probe_audio(path)
         A = scan_audio(path, True, quiet=True)
     except Exception as e:
-        print(f"Warning: music skipped ({e})")
-        return ""
+        raise RuntimeError(f"Music file could not be loaded: {e}") from e
     if A is None:
-        print("Warning: music skipped (no samples decoded).")
-        return ""
+        raise ValueError(f"Music file decoded no audio samples: {path}")
     if not quiet:
         print(f"[music] {Path(path).name}")
     st = A["step_ms"]
@@ -1492,15 +1490,20 @@ def main():
     meta = probe_video(vp)
     if meta["duration_ms"] <= 0:
         sys.exit("Could not determine the video duration.")
+    speech = []
+    if tp:
+        speech = load_transcript(tp, meta["duration_ms"], args.transcript_unit)
+    if mp:
+        if not Path(mp).exists():
+            raise FileNotFoundError(f"Music file not found: {mp}")
+        probe_audio(mp)
     sfps = args.sample_fps if args.sample_fps > 0 else auto_sample_fps(meta["duration_s"])
     faces = FaceFinder(Path(__file__).resolve().parent)
     arrs, base, dt_ms = scan_video(vp, meta, sfps, args.threshold, args.min_shot, args.max_shot, faces)
     print()
     A = scan_audio(vp, meta["has_audio"])
-    speech = []
     if tp:
         print(f"[3/3] Transcript: {Path(tp).name}")
-        speech = load_transcript(tp, meta["duration_ms"], args.transcript_unit)
         print(f"      {len(speech)} segments")
     else:
         print("[3/3] No transcript (visual + audio signals only).")
@@ -1511,7 +1514,7 @@ def main():
             music_txt = scan_music(mp, meta, A)
             print(f"      music block: {len(music_txt.encode('utf-8')) / 1024:.1f} KB (cap {MUSIC_MAX_KB:.0f} KB)")
         else:
-            print(f"Warning: music file not found, skipping: {mp}")
+            raise FileNotFoundError(f"Music file not found: {mp}")
     txt, kept, tier = render_sheet(vp, meta, base, arrs, A, speech, faces.kind, sfps, args.max_kb, min_sil, music_txt)
     out = Path(args.out) if args.out else vp.with_name(vp.stem + "_sheet.txt")
     out.write_text(txt, encoding="utf-8")
