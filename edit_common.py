@@ -188,8 +188,6 @@ def detect_unit(values, duration_ms, ints_only, hint=None, plan=False):
     if dur_s > 0:
         if mx > dur_s * 1.5:
             return "ms"  # bigger than the whole video counted in seconds -> must be ms
-        if plan and dur_s >= 5 and mx <= 1000 and not ints_only:
-            return "s"
         if plan and dur_s >= 5 and mx <= 1000:
             return "s"  # a plan whose every time is inside the first second (in ms) is really seconds
         return "ms" if ints_only else "s"
@@ -230,7 +228,7 @@ def _parse_srt(raw):
 
 
 def load_transcript(path, duration_ms=0, unit="auto"):
-    """-> sorted list of {"s": ms, "e": ms, "text": str, "words": [{"s","e","w"}]?}.  Never raises: returns [] + prints why."""
+    """-> sorted list of {"s": ms, "e": ms, "text": str, "words": [{"s","e","w"}]?}.  Returns [] only when no path is given; raises FileNotFoundError / ValueError on a bad file."""
     if not path:
         return []
     p = Path(path)
@@ -247,16 +245,17 @@ def load_transcript(path, duration_ms=0, unit="auto"):
 
     objs = []
     if suf == ".jsonl":
-        for line in raw.splitlines():
+        for ln, line in enumerate(raw.splitlines(), 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 o = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(o, dict):
-                objs.append(o)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"Transcript line {ln} is not valid JSON ({e}): {p}") from e
+            if not isinstance(o, dict):
+                raise ValueError(f"Transcript line {ln} is not a JSON object: {p}")
+            objs.append(o)
     else:
         i = min([x for x in (raw.find("["), raw.find("{")) if x != -1] or [0])
         try:
@@ -297,10 +296,16 @@ def load_transcript(path, duration_ms=0, unit="auto"):
             for w in ws:
                 if not isinstance(w, dict):
                     continue
-                ws_, we_ = _num(w.get("start")), _num(w.get("end"))
+                wks, wsv = _first(w, _START_KEYS)
+                wke, wev = _first(w, _END_KEYS)
+                ws_, we_ = _num(wsv), _num(wev)
                 wt = str(w.get("word") or w.get("text") or "").strip()
                 if ws_ is not None and we_ is not None and wt:
-                    wl.append({"s": int(round(ws_ * k)), "e": int(round(we_ * k)), "w": wt})
+                    ks_ = 1.0 if wks in ("start_ms", "startMs") else k  # *_ms keys are always ms
+                    ke_ = 1.0 if wke in ("end_ms", "endMs") else k
+                    wl.append({"s": int(round(ws_ * ks_)), "e": int(round(we_ * ke_)), "w": wt})
+            if ws and not wl:
+                raise ValueError(f"Transcript has 'words' but none has a readable start, end and word: {p}")
             if wl:
                 item["words"] = wl
         out.append(item)
@@ -402,17 +407,20 @@ def normalize_color_grade(g):
     if not g:
         return None
     if isinstance(g, str):
+        if g.strip().lower() in ("", "none"):
+            return None
         base = COLOR_PRESETS.get(g.strip().lower())
-        return dict(base) if base else None
+        if not base:
+            raise ValueError(f"Unknown color_grade '{g}'. Use one of: {', '.join(COLOR_PRESETS)}")
+        return dict(base)
     if isinstance(g, dict):
         out = {}
-        for k, (lo, hi) in _EQ_LIMITS.items():
-            if k in g:
-                v = _num(g[k])
-                if v is not None:
-                    out[k] = clamp(v, lo, hi)
+        for k, val in g.items():
+            if k not in _EQ_LIMITS or _num(val) is None:
+                raise ValueError(f"Bad color_grade entry '{k}': {val!r}")
+            out[k] = clamp(_num(val), *_EQ_LIMITS[k])
         return out or None
-    return None
+    raise ValueError(f"color_grade must be a preset name or an object, got {g!r}")
 
 
 def _norm_resolution(v):
@@ -431,7 +439,7 @@ def _norm_resolution(v):
         h -= h % 2
         if 64 <= w <= 7680 and 64 <= h <= 7680:
             return f"{w}x{h}"
-    return "source"
+    raise ValueError(f"Unknown or out-of-range resolution '{v}'")
 
 
 def _norm_xy(d, default_x=0.5, default_y=0.5):
@@ -512,6 +520,16 @@ def normalize_plan(raw, duration_ms):
                 vals.append(n)
                 if isinstance(v, float) and v != int(v):
                     ints_only = False
+    if hint is None and ints_only:
+        # integers that all make legal ms clips (>= 400 ms) are ms, even if all sit in the first second
+        lengths = []
+        for c in items:
+            if isinstance(c, dict):
+                a, b = _num(_first(c, _ALIASES_START)[1]), _num(_first(c, _ALIASES_END)[1])
+                if a is not None and b is not None:
+                    lengths.append(b - a)
+        if lengths and min(lengths) >= 400:
+            hint = "ms"
     unit = detect_unit(vals, duration_ms, ints_only, hint, plan=True)
     k = 1000.0 if unit == "s" else 1.0
     if unit == "s":
@@ -522,8 +540,10 @@ def normalize_plan(raw, duration_ms):
         g_in = raw.get("global") or raw.get("global_effects") or raw.get("settings") or {}
     g = _normalize_global(g_in if isinstance(g_in, dict) else {}, warns)
 
+    if len(items) > 400:
+        raise ValueError(f"Plan has {len(items)} clips; the maximum is 400.")
     clips = []
-    for idx, c in enumerate(items[:400], start=1):
+    for idx, c in enumerate(items, start=1):
         if not isinstance(c, dict):
             continue
         ks, sv = _first(c, _ALIASES_START)
@@ -550,14 +570,19 @@ def normalize_plan(raw, duration_ms):
 def _normalize_global(g, warns):
     out = {}
     out["resolution"] = _norm_resolution(g.get("resolution", g.get("aspect", "source")))
-    fit = str(g.get("fit", "crop")).lower()
-    out["fit"] = fit if fit in ("crop", "fit", "blur_pad") else ("blur_pad" if fit in ("blur", "pad_blur") else "crop")
+    fit = str(g.get("fit") or "crop").lower()
+    fit = "blur_pad" if fit in ("blur", "pad_blur") else fit
+    if fit not in ("crop", "fit", "blur_pad"):
+        raise ValueError(f"Unknown fit '{fit}'. Use crop, fit or blur_pad.")
+    out["fit"] = fit
     fps = g.get("fps", "source")
     f = _num(fps)
     out["fps"] = "source" if (str(fps).lower() == "source" or f is None) else int(clamp(f, 10, 120))
     out["crf"] = int(clamp(_num(g.get("crf"), 18), 10, 30))
-    out["ffmpeg_preset"] = str(g.get("ffmpeg_preset", "fast")) if str(g.get("ffmpeg_preset", "fast")) in (
-        "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower") else "fast"
+    preset = str(g.get("ffmpeg_preset") or "fast")
+    if preset not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower"):
+        raise ValueError(f"Unknown ffmpeg_preset '{preset}'")
+    out["ffmpeg_preset"] = preset
     out["color_grade"] = normalize_color_grade(g.get("color_grade"))
     out["audio_cleanup"] = bool(g.get("audio_cleanup", False))
     out["normalize_audio_lufs"] = clamp(_num(g.get("normalize_audio_lufs"), -14.0), -30.0, -5.0)
@@ -570,11 +595,15 @@ def _normalize_global(g, warns):
     if cap is True:
         cap = {"enabled": True}
     if isinstance(cap, dict) and cap.get("enabled", True):
-        style = str(cap.get("style", "pop")).lower()
-        pos = _POSITIONS.get(str(cap.get("position", "bottom")).lower(), "bottom")
+        style = str(cap.get("style") or "pop").lower()
+        if style not in ("pop", "classic", "box", "karaoke"):
+            raise ValueError(f"Unknown captions.style '{style}'")
+        pos = _POSITIONS.get(str(cap.get("position") or "bottom").lower())
+        if not pos:
+            raise ValueError(f"Unknown captions.position '{cap.get('position')}'")
         out["captions"] = {
             "enabled": True,
-            "style": style if style in ("pop", "classic", "box", "karaoke") else "pop",
+            "style": style,
             "position": pos,
             "max_words": int(clamp(_num(cap.get("max_words"), 4), 1, 10)),
             "font": str(cap.get("font", "")).strip()[:60],
@@ -586,7 +615,9 @@ def _normalize_global(g, warns):
     bg = g.get("background_music")
     if isinstance(bg, dict):
         pts = {}
-        for pt in (bg.get("volume_curve") or [])[:24]:
+        if len(bg.get("volume_curve") or []) > 24:
+            raise ValueError("background_music.volume_curve has more than 24 points.")
+        for pt in (bg.get("volume_curve") or []):
             if not isinstance(pt, dict):
                 continue
             t, v = _num(pt.get("t_ms", pt.get("t"))), _num(pt.get("volume", pt.get("v")))
@@ -603,7 +634,10 @@ def _normalize_global(g, warns):
             "volume_curve": [[t / 1000.0, pts[t]] for t in sorted(pts)],
         }
         segs = []
-        for si, sg in enumerate((bg.get("segments") or bg.get("music_segments") or [])[:80], start=1):
+        raw_segs = bg.get("segments") or bg.get("music_segments") or []
+        if len(raw_segs) > 80:
+            raise ValueError(f"background_music has {len(raw_segs)} segments; the maximum is 80.")
+        for si, sg in enumerate(raw_segs, start=1):
             if not isinstance(sg, dict):
                 continue
             d = {
@@ -670,7 +704,9 @@ def _normalize_clip(c, cid, s, e, warns):
         if v is not None and v > 0:
             out[k] = int(clamp(v, 10, 3000))
     ovs = []
-    for ov in (merged.get("text_overlays") or [])[:8]:
+    if len(merged.get("text_overlays") or []) > 8:
+        raise ValueError(f"Clip {cid}: more than 8 text_overlays.")
+    for ov in (merged.get("text_overlays") or []):
         if not isinstance(ov, dict):
             continue
         t = str(ov.get("text", "")).strip()

@@ -377,19 +377,10 @@ def analyze_keyframe(bgr):
            "skin": int(round(100.0 * float(skin.mean()))),
            "tex": "FLAT", "ortho": 0.0, "hif": 0.0, "hz": None, "vp": None, "lp": "NONE", "tilt": 0.0,
            "layout": "FLAT", "pal": "NA", "hue_ent": 0.0}
-    try:
-        tx = analyze_texture(gray)
-        out.update({"tex": tx["tex"], "ortho": tx["ortho"], "hif": tx["hif"]})
-    except Exception:
-        tx = {"lbp": None}
-    try:
-        out.update(analyze_geometry(bgr, gray))
-    except Exception:
-        pass
-    try:
-        out.update(analyze_layout(bgr, tx.get("lbp")))
-    except Exception:
-        pass
+    tx = analyze_texture(gray)
+    out.update({"tex": tx["tex"], "ortho": tx["ortho"], "hif": tx["hif"]})
+    out.update(analyze_geometry(bgr, gray))
+    out.update(analyze_layout(bgr, tx.get("lbp")))
     # subject guess without faces: where the image energy sits
     cx = float((mag.sum(axis=0) * np.arange(w)).sum() / (mag.sum() + 1e-9) / max(1, w - 1)) if mag.sum() > 0 else 0.5
     cy = float((mag.sum(axis=1) * np.arange(h)).sum() / (mag.sum() + 1e-9) / max(1, h - 1)) if mag.sum() > 0 else 0.5
@@ -1382,8 +1373,7 @@ def shot_line(s, lab, level, wpm):
         parts.append("G=" + ",".join(g))
         parts.append(f"D=p{a['par']:.2f},foe={a['foe']},b{a['blobs']}")
         parts.append("SIG=" + a["sig"] + (f"/{a['peak_hz']:.1f}Hz" if a["sig"] == "WALK" else ""))
-        if level <= 1:
-            parts.append("PAL=" + kf["pal"])
+        parts.append("PAL=" + kf["pal"])
         if level == 0:
             parts.append("LAY=" + kf["layout"])
     sx, sy, src = subject_xy(a, kf)
@@ -1621,8 +1611,9 @@ def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps
         return build(n_t, 2 if sc >= 0.6 else 3, "clean", 900 if sc >= 0.35 else 2000, 2, sc, int(8 + 592 * sc), int(1500 + 8740 * sc), True)
 
     best, ns = attempt(0.0)
-    if len(best) > cap:  # only reachable with an absurdly small cap
-        return trim_chars(best, cap), ns, "hard-trim"
+    if len(best) > cap:
+        raise RuntimeError(f"Cannot fit signal sheet into --max-chars {cap} even at minimum detail "
+                           f"(got {len(best)} chars). Increase --max-chars.")
     lo, hi = 0.0, 1.0
     for _ in range(11):
         mid = (lo + hi) / 2.0

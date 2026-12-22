@@ -137,9 +137,9 @@ def build_music_bed(song, segs, total_s, tmp):
         ins += ["-i", name]
         chains.append(f"[{k}:a]adelay={delay}|{delay}[m{k}]")
     mix = "".join(f"[m{k}]" for k in range(len(placed)))
-    fc = ";".join(chains) + f";{mix}amix=inputs={len(placed)}:normalize=0:duration=longest,apad,atrim=end={total_s:.3f}[o]"
+    fc = ";".join(chains) + f";{mix}amix=inputs={len(placed)}:normalize=0:duration=longest,apad=whole_dur={total_s:.3f},atrim=end={total_s:.3f}[o]"
     bed = tmp / "music_bed.wav"
-    run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + ins + ["-filter_complex", fc, "-map", "[o]", "-ar", "48000", "-ac", "2", str(bed.name)],
+    run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + ins + ["-filter_complex", fc, "-map", "[o]", "-t", f"{total_s:.3f}", "-ar", "48000", "-ac", "2", str(bed.name)],
            "music bed", cwd=str(tmp))
     return bed
 
@@ -429,28 +429,15 @@ def encode_clip(video, clip, g, ctx, is_last, next_is_dip, tmp, seg_path, transc
         ass_name = f"cap_{clip['id']:03d}.ass"
         (tmp / ass_name).write_text(build_ass(ctx["W"], ctx["H"], cues, cap_cfg if cap_cfg.get("enabled") else {}, overlays, sample), encoding="utf-8")
 
-    variants = []
-    zm = "scale"
-    variants.append((zm, bool(ass_name)))
-    last_err = None
-    for zoom_mode, use_subs in variants:
-        graph, out_dur = build_clip_graph(clip, g, ctx, is_last, next_is_dip, zoom_mode, use_subs, ass_name)
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start_s:.3f}", "-t", f"{dur_in:.3f}", "-i", str(video)]
-        if not ctx["has_audio"]:
-            cmd += ["-f", "lavfi", "-t", f"{out_dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-        cmd += ["-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", g["ffmpeg_preset"], "-crf", str(g["crf"]), "-pix_fmt", "yuv420p", "-profile:v", "high",
-                "-c:a", "flac", "-ar", "48000", "-ac", "2", "-t", f"{out_dur:.3f}", str(seg_path)]
-        try:
-            run_ff(cmd, f"clip {clip['id']}", cwd=str(tmp))
-            if ass_name and not use_subs:
-                print("      note: captions/titles skipped for this clip (your FFmpeg build has no libass).")
-            return out_dur
-        except FFError as e:
-            last_err = e
-            if seg_path.exists():
-                seg_path.unlink()
-    raise last_err
+    graph, out_dur = build_clip_graph(clip, g, ctx, is_last, next_is_dip, "scale", bool(ass_name), ass_name)
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start_s:.3f}", "-t", f"{dur_in:.3f}", "-i", str(video)]
+    if not ctx["has_audio"]:
+        cmd += ["-f", "lavfi", "-t", f"{out_dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+    cmd += ["-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", g["ffmpeg_preset"], "-crf", str(g["crf"]), "-pix_fmt", "yuv420p", "-profile:v", "high",
+            "-c:a", "flac", "-ar", "48000", "-ac", "2", "-t", f"{out_dur:.3f}", str(seg_path)]
+    run_ff(cmd, f"clip {clip['id']}", cwd=str(tmp))
+    return out_dur
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -473,6 +460,39 @@ def auto_transcript(video, plan_path):
         if p.exists() and (plan_path is None or p.resolve() != Path(plan_path).resolve()):
             return p
     return None
+
+
+def shifted_transcript(transcript, clip, offset_ms, out_ms):
+    """transcript lines of one clip, re-timed to the finished video (start/end/words in ms)."""
+    if clip.get("mute_audio"):
+        return []
+    a, b, speed = clip["start_ms"], clip["end_ms"], clip["speed"]
+
+    def to_out(t):
+        return int(round(offset_ms + min(out_ms, max(0.0, (t - a) / speed))))
+
+    rows = []
+    for seg in transcript:
+        if seg["e"] <= a or seg["s"] >= b:
+            continue
+        words = seg.get("words")
+        real = bool(words)
+        if not real:  # sentence-level timing: spread words by length
+            toks = seg["text"].split()
+            total = sum(len(x) + 1 for x in toks) or 1
+            t, words = float(seg["s"]), []
+            for tok in toks:
+                d = (seg["e"] - seg["s"]) * (len(tok) + 1) / total
+                words.append({"w": tok, "s": t, "e": t + d})
+                t += d
+        kept = [w for w in words if a <= (w["s"] + w["e"]) / 2 < b]
+        if kept:
+            row = {"start_ms": to_out(kept[0]["s"]), "end_ms": to_out(kept[-1]["e"]),
+                   "text": " ".join(w["w"] for w in kept)}
+            if real:
+                row["words"] = [{"word": w["w"], "start": to_out(w["s"]), "end": to_out(w["e"])} for w in kept]
+            rows.append(row)
+    return rows
 
 
 def resolve_output_size(g, meta):
@@ -504,6 +524,10 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             print(f"Captions: {len(transcript)} transcript segments from {Path(tp).name}")
         if not transcript:
             warns.append("Captions are on in the plan but no transcript was found. Pass --transcript FILE. Rendering without captions.")
+
+    spoken = transcript  # also used to write the re-timed transcript, even when captions are off
+    if not spoken and (transcript_path or auto_transcript(video, None)):
+        spoken = load_transcript(transcript_path or auto_transcript(video, None), meta["duration_ms"])
 
     bgm = g.get("background_music") or {}
     bgm_path = music_path or (bgm.get("path") or None)
@@ -552,7 +576,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
     tmp = Path(tempfile.mkdtemp(prefix="penny_render_", dir=str(tmp_root) if tmp_root else None))
     t0 = time.time()
     try:
-        segs, mute_ranges, cursor = [], [], 0.0
+        segs, mute_ranges, cursor, retimed = [], [], 0.0, []
         for i, clip in enumerate(clips):
             is_last = i == len(clips) - 1
             nxt_dip = (not is_last) and clips[i + 1]["transition_in"] == "dip_to_black"
@@ -561,6 +585,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             out_dur = encode_clip(video, clip, g, ctx, is_last, nxt_dip, tmp, seg, transcript, cap_cfg)
             if clip.get("mute_bgm"):
                 mute_ranges.append((cursor, cursor + out_dur))
+            retimed += shifted_transcript(spoken, clip, cursor * 1000.0, out_dur * 1000.0)
             cursor += out_dur
             segs.append(seg)
             frac = cursor / max(0.1, total_out)
@@ -628,17 +653,17 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
                 use_norm = False
         measured = None
         if use_norm:
-            try:  # two-pass loudness: measure the finished mix first, then apply with linear=true
-                mres = run_ff(final_cmd(True, measure=True), "loudness measure", cwd=str(tmp))
-                jm = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", mres.stderr or "")
-                if jm:
-                    cand = json.loads(jm[-1])
-                    if all(k in cand for k in ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset")) and \
-                            all(str(cand[k]).lstrip("-").replace(".", "", 1).isdigit() for k in ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset")):
-                        measured = cand
-                        print(f"      loudness measured: {cand['input_i']} LUFS -> target {lufs} (two-pass)")
-            except Exception as ex:
-                print(f"      loudness measure skipped ({str(ex)[:80]}), using single pass.")
+            # two-pass loudness: measure the finished mix first, then apply with linear=true
+            mres = run_ff(final_cmd(True, measure=True), "loudness measure", cwd=str(tmp))
+            jm = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", mres.stderr or "")
+            if not jm:
+                raise RuntimeError("Two-pass loudness measurement returned no JSON stats.")
+            cand = json.loads(jm[-1])
+            keys = ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset")
+            if not all(k in cand and str(cand[k]).lstrip("-").replace(".", "", 1).isdigit() for k in keys):
+                raise RuntimeError(f"Invalid loudness measurement values: {cand}")
+            measured = cand
+            print(f"      loudness measured: {cand['input_i']} LUFS -> target {lufs} (two-pass)")
         run_ff(final_cmd(use_norm, measured=measured), "final mux", cwd=str(tmp))
     finally:
         if keep_tmp:
@@ -651,6 +676,14 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
     print(f"\nDone: {out_path}\n  {fmt_clock(res['duration_ms'], False)} (planned {fmt_clock(total * 1000, False)}) | {res['width']}x{res['height']} | {size_mb:.1f} MB | {int(time.time() - t0)}s")
     if abs(res["duration_ms"] / 1000.0 - total) > 1.5:
         print("  warning: output length differs from the plan by more than 1.5 s.")
+    if spoken:
+        if not retimed:
+            print(f"  WARNING: no spoken lines remain in {out_path.name} (all clips muted or without speech). "
+                  "No transcript file written.")
+        else:
+            tr_out = out_path.with_suffix(".transcript.json")
+            tr_out.write_text(json.dumps(retimed, ensure_ascii=False, indent=1), encoding="utf-8")
+            print(f"  transcript for this video: {tr_out.name}")
     return out_path
 
 
@@ -698,7 +731,7 @@ def main():
         raw = p.read_text(encoding="utf-8-sig", errors="replace")
         render(v, raw, t, m, Path(args.out) if args.out else None, args.dry_run, args.keep_temp, args.tmp, p.parent)
     except (ValueError, json.JSONDecodeError) as e:
-        sys.exit(f"Plan problem: {e}")
+        sys.exit(f"Input problem: {e}")
     except (RuntimeError, FFError) as e:
         sys.exit(str(e))
 
