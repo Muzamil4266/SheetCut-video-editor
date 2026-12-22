@@ -144,6 +144,18 @@ def build_music_bed(song, segs, total_s, tmp):
     return bed
 
 
+def measure_rms(path, ranges_ms=None):
+    import numpy as np
+    raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-f", "f32le", "-ac", "1", "-ar", "16000", "-"])
+    a = np.frombuffer(raw, dtype=np.float32)
+    if ranges_ms:
+        parts = [a[max(0, int(s * 16)):min(a.size, int(e * 16))] for s, e in ranges_ms if e > s]
+        parts = [x for x in parts if x.size > 0]
+        if parts:
+            a = np.concatenate(parts)
+    return float(np.sqrt(np.mean(a * a))) if a.size else 0.0
+
+
 def eq_filter(grade):
     if not grade:
         return None
@@ -420,8 +432,8 @@ def encode_clip(video, clip, g, ctx, is_last, next_is_dip, tmp, seg_path, transc
 
     # captions + titles for this clip (times relative to the clip, output timeline)
     cues = []
-    if transcript and cap_cfg.get("enabled") and clip.get("captions", True):
-        cues = caption_chunks(transcript, clip["start_ms"], clip["end_ms"], speed, cap_cfg.get("max_words", 4))
+    # captions deferred to add_images.py via exported .ass
+    cues = []
     overlays = clip.get("text_overlays") or []
     ass_name = None
     if cues or overlays:
@@ -530,7 +542,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
         spoken = load_transcript(transcript_path or auto_transcript(video, None), meta["duration_ms"])
 
     bgm = g.get("background_music") or {}
-    bgm_path = music_path or (bgm.get("path") or None)
+    bgm_path = music_path or None
     if bgm_path:
         cand = Path(bgm_path)
         if not cand.is_absolute():
@@ -544,9 +556,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
 
     total_out = sum((c["end_ms"] - c["start_ms"]) / 1000.0 / c["speed"] for c in clips)
     music_segs = []
-    if bgm_path and bgm.get("segments"):
-        song_ms = probe_audio(bgm_path)["duration_ms"]
-        music_segs = resolve_music_segments(bgm["segments"], clips, total_out * 1000.0, song_ms, bgm.get("start_ms", 0), warns)
+    if False: pass
     print(f"\nVideo : {video.name}  {meta['width']}x{meta['height']} {meta['fps']:.2f}fps {fmt_clock(meta['duration_ms'], False)}  audio={'yes' if meta['has_audio'] else 'no'}")
     print(f"Output: {W}x{H} {fps:.2f}fps crf{g['crf']} fit={g['fit']}  clips={len(clips)}  length~{fmt_clock(total_out * 1000, False)}")
     if bgm_path:
@@ -596,13 +606,24 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
         if music_segs:
             print("[music] building the music track from the plan ...")
             bgm_path = build_music_bed(bgm_path, music_segs, cursor, tmp)  # whole-video bed: already positioned, looped and cross-faded
-            bgm = dict(bgm, start_ms=0, loop=False)
+            bgm = dict(bgm, start_ms=0, loop=False, volume=1.0)
             bgm_path = str(Path(bgm_path).resolve())
 
         (tmp / "list.txt").write_text("".join(f"file '{s.name}'\n" for s in segs), encoding="utf-8")
         total = cursor
         lufs = g["normalize_audio_lufs"]
         print("[final] joining clips + audio ...")
+
+        if bgm_path:
+            bgm = {"start_ms": 0, "loop": True, "duck": False, "volume": 0.50, "fade_in_ms": 0, "fade_out_ms": 0}
+            if meta["has_audio"]:
+                ranges = [(seg["s"], seg["e"]) for seg in spoken] if spoken else None
+                sp_rms = measure_rms(video, ranges)
+                mu_rms = measure_rms(bgm_path)
+                if sp_rms > 1e-5 and mu_rms > 1e-5:
+                    auto_vol = max(0.01, min(4.0, (sp_rms / 2.0) / mu_rms))
+                    bgm["volume"] = auto_vol
+                    print(f"[music] speech_rms={sp_rms:.4f}, music_rms={mu_rms:.4f}, target(1/2)={sp_rms / 2.0:.4f} -> volume={auto_vol:.3f} (loop=on, duck=off)")
 
         def final_cmd(use_norm, measure=False, measured=None):
             norm = f"loudnorm=I={lufs}:TP=-1.5:LRA=11" if use_norm else "anull"
@@ -613,7 +634,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
                 norm += ":print_format=json"
             base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info" if measure else "error", "-f", "concat", "-safe", "0", "-i", "list.txt"]
             if bgm_path:
-                vol = float(bgm.get("volume", 0.14))
+                vol = float(bgm.get("volume", 0.30))
                 base_expr = music_volume_expr(vol, bgm.get("volume_curve"))
                 if mute_ranges:
                     cond = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in mute_ranges)
@@ -630,7 +651,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
                       f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=start={s0:.3f}:end={s0 + total:.3f},asetpts=PTS-STARTPTS,{fin}{vexpr},"
                       f"afade=t=out:st={max(0.0, total - fade_d):.3f}:d={fade_d:.3f}[bgm];")
                 if bgm.get("duck", True):
-                    fc += (f"[bgm][sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=500[bd];"
+                    fc += (f"[bgm][sc]sidechaincompress=threshold=0.08:ratio=3:attack=20:release=350[bd];"
                            f"[vo][bd]amix=inputs=2:normalize=0:duration=first,{norm}[aout]")
                 else:
                     fc += f"[vo][bgm]amix=inputs=2:normalize=0:duration=first,{norm}[aout]"
@@ -684,6 +705,14 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             tr_out = out_path.with_suffix(".transcript.json")
             tr_out.write_text(json.dumps(retimed, ensure_ascii=False, indent=1), encoding="utf-8")
             print(f"  transcript for this video: {tr_out.name}")
+            if cap_cfg.get("enabled"):
+                norm_tr=load_transcript(tr_out, res["duration_ms"])
+                cues=caption_chunks(norm_tr, 0, res["duration_ms"], 1.0, cap_cfg.get("max_words", 4))
+                if cues:
+                    sample=" ".join(w for c in cues for w,_ in c["words"])
+                    ass_out=out_path.with_suffix(".ass")
+                    ass_out.write_text(build_ass(W, H, cues, cap_cfg, [], sample), encoding="utf-8")
+                    print(f"  captions for overlays: {ass_out.name}")
     return out_path
 
 

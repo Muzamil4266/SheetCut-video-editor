@@ -333,9 +333,6 @@ Cut on silence gaps (SIL lines) and speech boundaries (T lines / PAUSE list), no
   "audio_cleanup": true, "normalize_audio_lufs": -14,
   "fade_out_end_ms": 800,
   "captions": {"enabled": true, "style": "pop", "position": "bottom", "max_words": 4},   // style: pop|classic|box|karaoke ; position: bottom|center|top
-  "background_music": {"path": "song.mp3", "volume": 0.14, "duck": true,   // optional; if the sheet has a # MUSIC section use its numbers
-   "start_ms": 0, "loop": true, "fade_in_ms": 1500, "fade_out_ms": 2000,
-   "volume_curve": [{"t_ms": 0, "volume": 0.08}, {"t_ms": 9000, "volume": 0.25}]}  // start_ms = where in the SONG to begin; volume_curve t_ms = time in the OUTPUT video (after your cuts), linear between points, replaces volume
  },
  "clips": [
   {"start": 12340, "end": 18900, "label": "hook",
@@ -350,23 +347,6 @@ Cut on silence gaps (SIL lines) and speech boundaries (T lines / PAUSE list), no
    "captions": true}                 // false = no captions on this clip
  ]
 }
-Music: path = the file name given in the # MUSIC section. Swell the music where the video has no speech, keep it low under speech.
-MUSIC FOR THE WHOLE VIDEO: the song may be much shorter than the video (3 min song, 1 h video). Do NOT just start it once and let it
-repeat blindly, and do NOT score only the first minutes. Walk through the WHOLE video shot by shot and give background_music a
-"segments" list that covers it from first to last second, changing the music wherever the scene, mood, energy or visuals change:
-   "segments": [
-    {"video_start_ms": 0,     "video_end_ms": 95000,  "song_start_ms": 0,      "label": "calm intro"},
-    {"video_start_ms": 95000, "video_end_ms": 240000, "song_start_ms": 61000,  "song_end_ms": 83000, "gain": 1.0, "crossfade_ms": 800, "label": "chase, loud part of the song, repeated"},
-    {"video_start_ms": 240000,"video_end_ms": 610000, "song_start_ms": 0,      "gain": 0.7, "crossfade_ms": 2500, "label": "quiet walk"}
-   ]
- - video_start_ms/video_end_ms = time in the ORIGINAL video (they are mapped through your cuts for you). Use out_start_ms/out_end_ms instead
-   only if you prefer time in the OUTPUT video. Segments in order, no overlap; a gap is filled by the previous segment, the last one runs to the end.
- - song_start_ms = where in the SONG this segment begins (use a beat/section start from the # MUSIC block). song_end_ms is optional: if you
-   give it, that song region (e.g. one chorus or whole bars) repeats until the segment ends; if you leave it out, the song plays to its end
-   and then starts over from 0. Pick a different song region for each new scene or mood: quiet sections under dialogue / calm shots,
-   loud sections for action, drops on big visual changes. Cutting hard (crossfade_ms 0-200) at a scene change is fine; use 1000-3000 for smooth mood changes.
- - gain 0-2 (relative to background_music.volume), crossfade_ms 0-6000 (blend with the previous segment), loop true|false.
- - Re-using the same song region in several far-apart segments is fine. Aim for one segment per scene / mood change, not one per shot (max 80).
 Rules: keep each clip >= 400 ms; end > start; max 400 clips; leave unused keys out; keep the user's requested total length.
 """
 

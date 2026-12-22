@@ -5,7 +5,7 @@
 
 Needs: edit_common.py, image_matcher.py and face_detection_yunet*.onnx in the same folder.
 """
-import argparse, subprocess, sys, tempfile
+import argparse, random, re, subprocess, sys, tempfile
 from pathlib import Path
 
 import cv2
@@ -18,7 +18,34 @@ from image_matcher import FOLDER, match
 SIZES_WIDE, SIZES_TALL = (0.48, 0.42, 0.36), (0.62, 0.54, 0.46)  # card width / video width
 MAX_HEIGHT = 0.52      # card height / video height
 CAPTION_ZONE = 0.74    # nothing goes below this (captions live there)
-FADE_S = 0.25
+FADE_S = 0.10
+LEAD_MS = 100
+
+
+def _ass_ms(ts):
+    h, m, s = ts.strip().split(":")
+    sec, cs = (s.split(".") + ["0"])[:2]
+    return ((int(h) * 60 + int(m)) * 60 + int(sec)) * 1000 + int(cs.ljust(2, "0")[:2]) * 10
+
+
+def load_ass_transcript(ass_path):
+    """Parse Dialogue lines from an .ass file into transcript segments for image_matcher."""
+    out = []
+    for line in Path(ass_path).read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        parts = line.split(",", 9)
+        if len(parts) < 10:
+            continue
+        style = parts[3].strip()
+        if style and style != "Cap":
+            continue
+        s, e = _ass_ms(parts[1]), _ass_ms(parts[2])
+        txt = re.sub(r"\{[^}]*\}", "", parts[9])
+        txt = txt.replace("\\N", " ").replace("\\n", " ").strip()
+        if txt and e > s:
+            out.append({"s": s, "e": e, "text": txt})
+    return sorted(out, key=lambda x: x["s"])
 
 
 def pick():
@@ -26,10 +53,12 @@ def pick():
     from tkinter import filedialog
     root = tk.Tk()
     root.withdraw()
-    v = filedialog.askopenfilename(title="Select the video", filetypes=[("Video", "*.mp4 *.mkv *.mov *.webm *.avi *.m4v")])
-    t = v and filedialog.askopenfilename(title="Select the transcript OF THIS VIDEO", filetypes=[("Transcript", "*.json *.jsonl *.srt *.vtt")])
-    f = t and filedialog.askdirectory(title="Select the images folder", initialdir=FOLDER)
-    return v, t, f
+    v = filedialog.askopenfilename(title="1. Select the video", filetypes=[("Video", "*.mp4 *.mkv *.mov *.webm *.avi *.m4v")])
+    if not v:
+        return None, None, None
+    ass = filedialog.askopenfilename(title="2. Select .ass captions file (Cancel to skip)", filetypes=[("ASS Subtitles", "*.ass"), ("All", "*.*")])
+    f = filedialog.askdirectory(title="3. Select the supporting images folder", initialdir=FOLDER)
+    return v, (ass or None), (f or None)
 
 
 def face_detector():
@@ -63,37 +92,19 @@ def look(video, t_s, total_s, size, detector):
 
 
 def place(busy, faces, img_w, img_h, last):
-    """-> (score, name, x, y, card_w, card_h) in analysis-frame pixels, or None"""
     H, W = busy.shape
-    margin = int(0.04 * min(W, H))
-    best = None
-    for rank, frac in enumerate(SIZES_TALL if H > W else SIZES_WIDE):
-        scale = min(frac * W / img_w, MAX_HEIGHT * H / img_h)
-        cw, ch = int(img_w * scale), int(img_h * scale)
-        left, mid, right = margin, (W - cw) // 2, W - cw - margin
-        top, centre, low = margin, max(margin, int(0.45 * H - ch / 2)), int(CAPTION_ZONE * H) - ch
-        spots = {"top-right": (right, top), "top-left": (left, top), "top": (mid, top),
-                 "right": (right, centre), "left": (left, centre), "low-right": (right, low), "low-left": (left, low)}
-        for name, (x, y) in spots.items():
-            if y < 0 or y + ch > CAPTION_ZONE * H + 1:
-                continue
-            score = float(busy[y:y + ch, x:x + cw].mean())
-            score += 0.02 * rank + (0.025 if name == last else 0) + (0.015 if name.startswith("low") else 0)
-            if best is None or score < best[0]:
-                best = (score, name, x, y, cw, ch)
-    return best
+    return (0.0, "full", 0, 0, W, H)
 
 
 def make_card(src, width, height, border, out):
     with Image.open(src) as im:
         im = ImageOps.exif_transpose(im).convert("RGB")
-        im = im.resize((max(2, width - 2 * border), max(2, height - 2 * border)), Image.LANCZOS)
-    card = ImageOps.expand(im, border=border, fill="white")
+        card = ImageOps.fit(im, (max(2, width), max(2, height)), Image.LANCZOS)
     card.save(out)
     return card.size
 
 
-def build_filter(cards, W):
+def build_filter(cards, W, ass_name=None):
     chains, last = [], "[0:v]"
     for i, c in enumerate(cards, 1):
         t0, t1, d = c["t0"], c["t0"] + c["dur"], c["dur"]
@@ -103,13 +114,14 @@ def build_filter(cards, W):
             x = f"'{x}-{int(0.08 * W)}*{slide}'"
         elif "right" in c["pos"]:
             x = f"'{x}+{int(0.08 * W)}*{slide}'"
-        else:
+        elif c["pos"] != "full":
             y = f"'{y}-{int(0.05 * W)}*{slide}'"
         chains.append(f"[{i}:v]format=rgba,fade=t=in:st=0:d={FADE_S}:alpha=1,"
                       f"fade=t=out:st={d - FADE_S:.3f}:d={FADE_S}:alpha=1,setpts=PTS+{t0:.3f}/TB[c{i}]")
         chains.append(f"{last}[c{i}]overlay=x={x}:y={y}:eof_action=pass:enable='between(t,{t0:.3f},{t1:.3f})'[v{i}]")
         last = f"[v{i}]"
-    chains.append(f"{last}scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[vout]")
+    sub = f",subtitles=filename={ass_name}" if ass_name else ""
+    chains.append(f"{last}scale=trunc(iw/2)*2:trunc(ih/2)*2{sub},format=yuv420p[vout]")
     return ";".join(chains)
 
 
@@ -119,19 +131,35 @@ def main():
     ap.add_argument("transcript", nargs="?")
     ap.add_argument("--folder", default=None)
     ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--ass", default=None)
     args = ap.parse_args()
 
     video, tpath, folder = args.video, args.transcript, args.folder or FOLDER
-    if not (video and tpath):
-        video, tpath, folder = pick()
-        if not (video and tpath and folder):
+    ass_picked = args.ass
+    if not video:
+        video, ass_picked, folder = pick()
+        if not (video and folder):
             sys.exit("Cancelled.")
     video, folder = Path(video).resolve(), Path(folder)
     meta = probe_video(video)
     W, H, total = meta["width"], meta["height"], meta["duration_ms"]
-    transcript = load_transcript(tpath, total)
+    if tpath:
+        transcript = load_transcript(tpath, total)
+    elif ass_picked:
+        transcript = load_ass_transcript(ass_picked)
+        print(f"Derived {len(transcript)} caption segments from {Path(ass_picked).name}")
+    else:
+        sibling_ass = video.with_suffix(".ass")
+        if sibling_ass.exists():
+            ass_picked = str(sibling_ass)
+            transcript = load_ass_transcript(sibling_ass)
+            print(f"Using sibling captions: {sibling_ass.name} ({len(transcript)} segments)")
+        else:
+            sys.exit("No .ass captions file provided, so there is no text to match images against.")
+    if not transcript:
+        sys.exit("No caption dialogue lines found in the .ass file.")
     if max(s["e"] for s in transcript) > total + 3000:
-        print("WARNING: transcript is longer than the video. Is it the transcript of THIS video?")
+        print("WARNING: captions are longer than the video. Are they for THIS video?")
 
     picks, wanted = match(transcript, total, folder)
     aw = 480
@@ -157,7 +185,7 @@ def main():
             last = name
             png = Path(tmp) / f"card_{len(cards)}.png"
             make_card(src, int(cw * k), int(ch * k), border, png)
-            cards.append({"png": png, "t0": p["t"] / 1000, "dur": p["duration_ms"] / 1000,
+            cards.append({"png": png, "t0": max(0.0, (p["t"] - LEAD_MS) / 1000), "dur": p["duration_ms"] / 1000,
                           "x": int(x * k), "y": int(y * k), "pos": name})
             print(f"{fmt_clock(p['t']):>7}  {p['word']:<14} {p['file']}  {name}")
         print(f"\nWanted {wanted}, placed {len(cards)}.")
@@ -172,10 +200,16 @@ def main():
         cmd = ["ffmpeg", "-y", "-v", "error", "-stats", "-i", str(video)]
         for c in cards:
             cmd += ["-loop", "1", "-framerate", f"{meta['fps']:.3f}", "-t", f"{c['dur']:.3f}", "-i", str(c["png"])]
-        cmd += ["-filter_complex", build_filter(cards, W), "-map", "[vout]", "-map", "0:a?",
+        ass_src = Path(ass_picked) if ass_picked else None
+        ass_name = None
+        if ass_src and ass_src.exists():
+            ass_name = "captions.ass"
+            (Path(tmp) / ass_name).write_bytes(ass_src.read_bytes())
+            print(f"Captions on top: {ass_src.name}")
+        cmd += ["-filter_complex", build_filter(cards, W, ass_name), "-map", "[vout]", "-map", "0:a?",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-c:a", "aac", "-b:a", "192k",
                 "-movflags", "+faststart", str(out)]
-        if subprocess.run(cmd).returncode != 0:
+        if subprocess.run(cmd, cwd=tmp).returncode != 0:
             sys.exit("FFmpeg failed, see message above.")
         print("Done:", out)
 

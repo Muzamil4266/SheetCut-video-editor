@@ -1403,7 +1403,7 @@ def header_text(video_path, meta, n_shots, n_base, faces_kind, tier, max_chars, 
         f"# VIDEO SIGNAL SHEET {VERSION} | cap={int(max_chars)}chars | detail-tier={tier} | shots={n_shots}/{n_base}\n"
         f"File: {Path(video_path).name} | duration={meta['duration_ms']}ms ({dur}) | {meta['width']}x{meta['height']} "
         f"({'portrait' if meta['height'] > meta['width'] else 'landscape' if meta['width'] > meta['height'] else 'square'}) "
-        f"{meta['fps']:.2f}fps {meta['codec']} | audio={'yes' if meta['has_audio'] else 'NO'} | transcript={'yes' if has_tr else 'no'} | music={'yes' if has_music else 'no'} | faces={faces_kind}\n"
+        f"{meta['fps']:.2f}fps {meta['codec']} | audio={'yes' if meta['has_audio'] else 'NO'} | transcript={'yes' if has_tr else 'no'} | faces={faces_kind}\n"
         + (note + "\n" if note else "") + ("-" * 72) + "\n" + PLAN_SPEC_TEXT + ("-" * 72) + "\n" + LEGEND + ("-" * 72) + "\n"
     )
 
@@ -1636,12 +1636,10 @@ def pick_files_gui():
     root.withdraw()
     v = filedialog.askopenfilename(title="Select video", filetypes=[("Video", "*.mp4 *.mkv *.mov *.webm *.avi *.3gp *.m4v"), ("All", "*.*")])
     if not v:
-        return None, None, None
+        return None, None
     t = filedialog.askopenfilename(title="Select transcript (JSON / JSONL / SRT) - Cancel to skip",
                                    filetypes=[("Transcript", "*.json *.jsonl *.srt *.vtt"), ("All", "*.*")])
-    m = filedialog.askopenfilename(title="Select background music (Cancel to skip)",
-                                   filetypes=[("Audio", "*.mp3 *.wav *.m4a *.aac *.ogg *.flac"), ("All", "*.*")])
-    return v, (t or None), (m or None)
+    return v, (t or None)
 
 
 REQUIRED_FILES = ("pp-ocrv6_tiny_det.onnx", "mobilenetv3_small.onnx", "imagenet_classes.txt")
@@ -1680,7 +1678,6 @@ def main():
     ap.add_argument("--min-shot", type=float, default=1.0)
     ap.add_argument("--max-shot", type=float, default=20.0, help="split long shots every N seconds (0 = never)")
     ap.add_argument("--min-silence-ms", type=int, default=0, help="0 = automatic (350 ms, longer for very long videos)")
-    ap.add_argument("--music", default=None, help="optional song: adds a # MUSIC block (max 10 KB) to the sheet")
     ap.add_argument("--transcript-unit", choices=["auto", "ms", "s"], default="auto")
     ap.add_argument("--max-chars", type=int, default=100000, help="hard ceiling for the sheet size; any video length is auto-fitted under it")
     ap.add_argument("--out", default="", help="output .txt path (default: next to the video)")
@@ -1688,13 +1685,13 @@ def main():
     args = ap.parse_args()
 
     if args.video:
-        vp, tp, mp = Path(args.video), args.transcript, args.music
+        vp, tp = Path(args.video), args.transcript
     else:
-        v, t, mu = pick_files_gui()
+        v, t = pick_files_gui()
         if not v:
             print("No video selected.")
             return
-        vp, tp, mp = Path(v), t, (args.music or mu)
+        vp, tp = Path(v), t
     if not vp.exists():
         sys.exit(f"Video not found: {vp}")
 
@@ -1704,10 +1701,7 @@ def main():
     speech = []
     if tp:
         speech = load_transcript(tp, meta["duration_ms"], args.transcript_unit)
-    if mp:
-        if not Path(mp).exists():
-            raise FileNotFoundError(f"Music file not found: {mp}")
-        probe_audio(mp)
+
     sfps = args.sample_fps if args.sample_fps > 0 else auto_sample_fps(meta["duration_s"])
     global _TAGGER
     script_dir = Path(__file__).resolve().parent
@@ -1723,19 +1717,12 @@ def main():
         print("[3/3] No transcript (visual + audio signals only).")
     min_sil = args.min_silence_ms or (350 if meta["duration_s"] <= 3600 else 500)
     music_txt = ""
-    if mp:
-        if Path(mp).exists():
-            music_txt = scan_music(mp, meta, A)
-            print(f"      music block: {len(music_txt.encode('utf-8')) / 1024:.1f} KB (cap {MUSIC_MAX_KB:.0f} KB)")
-        else:
-            raise FileNotFoundError(f"Music file not found: {mp}")
     txt, kept, tier = render_sheet(vp, meta, base, arrs, A, speech, faces.kind, sfps, args.max_chars, min_sil, music_txt)
     out = Path(args.out) if args.out else vp.with_name(vp.stem + "_sheet.txt")
     out.write_text(txt, encoding="utf-8")
     print(f"\nDone: {out}\n  {len(txt)} chars (cap {args.max_chars}) | shots {kept}/{len(base)} | {tier}")
     print("  Paste the whole file into your AI, then tell it how you want the video edited.")
-    if music_txt:
-        print(f"  Render with the same song:  python render_edit_plan.py VIDEO PLAN.json --music \"{mp}\"")
+
     if args.save_json:
         jp = out.with_suffix(".json")
         jp.write_text(json.dumps({"meta": meta, "shots": [{k: v for k, v in b.items() if k != "kf"} for b in base]}, indent=1, default=str), encoding="utf-8")
