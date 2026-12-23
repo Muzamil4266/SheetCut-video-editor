@@ -202,7 +202,7 @@ def main():
             cmd += ['-loop', '1', '-framerate', f"{meta['fps']:.3f}", '-t', f"{c['dur']:.3f}", '-i', c['png'].name]
         ass_src = Path(ass_picked) if ass_picked else None
         ass_name = None
-        if ass_src and ass_src.exists():
+        if args.ass and ass_src and ass_src.exists():
             ass_name = "captions.ass"
             (Path(tmp) / ass_name).write_bytes(ass_src.read_bytes())
             print(f"Captions on top: {ass_src.name}")
