@@ -1,125 +1,147 @@
-# SheetCut — AI-Driven Video Editor
+# SheetCut Video Editor
 
-**SheetCut** turns any video into a compact text **signal sheet** that an AI can read
-like it watched the video. You paste the sheet into any AI, describe the edit you want,
-and SheetCut renders the AI's **edit plan** into a finished MP4.
-
-    video.mp4 ──► video_signal_sheet.py ──► sheet.txt ──► AI ──► plan.json ──► render_edit_plan.py ──► final.mp4
-
-All the heavy lifting is pure math + FFmpeg — no AI inside the tools, no internet needed.
-The AI only makes the creative editing decisions; the renderer does the actual editing.
-
----
-
-## How it works (3 steps)
-
-### 1. Make the sheet
-    python video_signal_sheet.py VIDEO.mp4 [TRANSCRIPT.json] [--music SONG.mp3]
-
-Produces `VIDEO_sheet.txt` (< ~195 KB) describing the video:
-- **shots** — cut strength, camera move, steadiness, subject motion
-- **look** — brightness, contrast, saturation, warmth, sharpness, texture, palette
-- **geometry** — horizon line, tilt, vanishing point
-- **subject** — face position, moving subject, image energy (for reframing)
-- **audio** — loudness, spectrum, silence ranges, hits, tempo
-- **speech** — transcript lines inside each shot, speaking speed
-- **music** (optional) — a ≤10 KB `# MUSIC` block: loudness, tempo, sections, peak window, suggested volumes
-- The exact **edit-plan JSON format** the AI must answer with is embedded in the header.
-
-### 2. Ask an AI
-Paste the sheet into any AI and tell it what you want, e.g.:
-> "Make a 30-second vertical reel with captions, keep the best parts, add the song."
-
-The AI replies with an **edit plan JSON** — save it as `plan.json`.
-The plan format is defined once in `edit_common.py` and pasted into the sheet, so the AI
-always knows what to write. Sloppy answers (seconds vs ms, markdown fences, missing keys)
-are repaired with warnings, never crashes.
-
-### 3. Render
-    python render_edit_plan.py VIDEO.mp4 plan.json [--transcript T.json] [--music SONG.mp3]
-
-Outputs `VIDEO_edit.mp4`.
-
----
+**SheetCut** is an AI-assisted, signal-driven video editing pipeline and desktop wizard. It analyzes any video into a compact text **signal sheet** (capturing shot boundaries, camera motion, texture, geometry, face presence, audio loudness/tempo, and optional transcript), lets an AI generate a structured JSON edit plan (`penny-edit-plan/1`), and renders the final MP4 with reframing, color grading, speed changes, transitions, scored background music, face-aware supporting image cards, and `.ass` captions.
 
 ## Features
 
-**Editing**
-- Exact cuts, speed (with pitch-safe audio), reorder clips
-- Stabilise, denoise, horizon fix (auto-rotate from the sheet's tilt)
-- Reframe to reel / square / landscape: crop follows the subject, black bars, or blurred background
-- Animated punch-in zoom (focal point from the sheet)
-- Colour grade (eq presets + custom), colour balance, sharpen, vignette
-- Fades, dip-to-black, flash transitions
-- **Captions** burned in from the transcript (pop / karaoke / classic / box styles, auto font)
-- **Text titles / overlays** with fade in/out
-- Audio clean-up, gain, mute, loudness normalisation
-- **Background music** with auto-ducking under speech, start point, loop, fades and volume curve
+* **Signal Sheet Generation (`video_signal_sheet.py`)**
+  * Converts any video into a compact text signal sheet (auto-fitted under `--max-chars`, default `100,000` chars) so an AI can "read" the entire video.
+  * Analyzes visual shots (cut strength, camera motion, zoom, tilt, sharpness, blur, brightness/fade trends), keyframe geometry/layout/texture/color palette, and faces via YuNet ONNX.
+  * Runs on-screen text detection (`pp-ocrv6_tiny_det.onnx`) and scene tagging (`mobilenetv3_small.onnx` + `imagenet_classes.txt`) once per shot keyframe.
+  * Scans audio for loudness (`dB`), silence ranges, onset hits, spectral balance, and tempo (BPM & beat grid).
+  * Supports optional transcripts (`.json`, `.jsonl`, `.srt`, `.vtt`) and aligns speech runs to shots.
+* **Edit Plan Rendering (`render_edit_plan.py`)**
+  * Consumes the original video and an AI-generated edit-plan JSON (`penny-edit-plan/1` schema, also handles wrapped JSON/markdown chatter).
+  * Applies clip trimming, speed scaling (`atempo` + `setpts`), reframing (`crop`, `fit`, `blur_pad`), dynamic zoom/pan, rotation, stabilization, video denoising, sharpening, vignette, and color grading presets/custom `eq` + `colorbalance`.
+  * Builds a full-timeline **scored background music bed** with segment mapping, looping, crossfades, and volume curves.
+  * Exports re-timed `.transcript.json` and supports `.ass` caption/overlay generation (including Hindi/Devanagari font fallback via `Nirmala UI`).
+* **Face-Aware Supporting Image Cards (`add_images.py` & `image_matcher.py`)**
+  * Matches transcript or `.ass` dialogue words against a local image index (`image_index_clean.json`) using exact matches, stand-ins, and WordNet hypernym parents.
+  * Inspects 3 video frames per card using edge density (Canny) and YuNet face detection to place cards without covering faces.
+  * Renders smooth slide-in/fade-out RGBA overlays onto the video.
+* **Desktop GUI Wizard (`sheetcut_gui.py`)**
+  * A dark-themed CustomTkinter wizard that wraps the entire workflow:
+    1. Options (Music / Captions / Supporting Images toggles)
+    2. Pick Video & Paste Transcript (or paste an existing signal sheet)
+    3. Review & Copy Signal Sheet
+    4. Paste AI Edit Plan JSON
+    5. Pick Background Music *(optional)*
+    6. Render Video (or pick an already rendered video)
+    7. Add Supporting Images *(optional)*
+    8. Apply `.ass` Captions *(optional)*
+    9. Done (Open Output Folder / Start Over)
+* **Shared Contract (`edit_common.py`)**
+  * Provides rotation-aware `ffprobe` wrappers (`probe_video`, `probe_audio`), transcript loading/unit detection, JSON extraction, plan normalization (`normalize_plan`), and music segment timeline mapping (`resolve_music_segments`).
 
-**Music analysis (in the sheet)**
-- Level, dynamic range, tone (centroid / flatness / bands)
-- Tempo + beat grid
-- Loudness profile, sections (quiet / mid / LOUD), beat-snapped section starts
-- Loudest 10 s window (chorus / drop)
-- Suggested volumes relative to the video's own loudness
+## Project Structure
 
-**Robustness**
-- Works on silent / black / blank videos, rotated phone videos, 1-second clips, multi-hour videos
-- Auto frame sampling and auto shot merging to stay under the size cap
-- Never crashes on a sloppy AI answer — repairs and warns
-
----
+| File | Lines | Purpose |
+| :--- | :--- | :--- |
+| `edit_common.py` | 780 | Shared contract: probing, transcript parsing, JSON extraction, edit-plan schema (`penny-edit-plan/1`) normalization, music mapping |
+| `video_signal_sheet.py` | 1732 | Video/audio/transcript analyzer that outputs a compact AI-readable signal sheet |
+| `render_edit_plan.py` | 770 | FFmpeg-based renderer: video + edit-plan JSON (+ optional music/transcript) → MP4 |
+| `image_matcher.py` | 214 | Transcript-to-image matcher using `image_index_clean.json` and NLTK WordNet |
+| `add_images.py` | 221 | Places matched supporting image cards onto a video while avoiding faces |
+| `sheetcut_gui.py` | 1054 | CustomTkinter GUI wizard orchestrating the full pipeline |
 
 ## Requirements
 
-- **Python 3.9+**
-- **FFmpeg** (`ffmpeg` + `ffprobe` on PATH — a full build with `libass` for captions)
-- Python packages: `pip install opencv-python numpy`
-- Optional: `face_detection_yunet*.onnx` next to the scripts for better face detection
-  (otherwise OpenCV's built-in Haar cascade is used — no download needed)
+### System Dependencies
 
----
+* **Python 3.9+**
+* **FFmpeg & FFprobe** installed and available on your system `PATH`
 
-## Files
+### Python Packages
 
-| File | Job |
-|---|---|
-| `video_signal_sheet.py` | video → text signal sheet |
-| `render_edit_plan.py` | video + plan → finished MP4 |
-| `edit_common.py` | shared contract: probe, transcript, plan format |
+```bash
+pip install opencv-python numpy onnxruntime pillow customtkinter nltk
+```
 
-Keep all three in the **same folder**.
+*(For `image_matcher.py` / `add_images.py`, ensure NLTK WordNet data is downloaded:)*
 
----
+```bash
+python -c "import nltk; nltk.download('wordnet')"
+```
 
-## Quick start
+### Model & Asset Files
 
-    # 1. make the sheet
-    python video_signal_sheet.py video.mp4 transcript.json --music song.mp3
+Place these files in the project root directory (strictly checked at startup by `video_signal_sheet.py` and `add_images.py`):
 
-    # 2. paste sheet.txt into your AI, describe the edit, save the answer as plan.json
+* `pp-ocrv6_tiny_det.onnx` (on-screen text detection)
+* `mobilenetv3_small.onnx` (scene tagging)
+* `imagenet_classes.txt` (labels for `mobilenetv3_small.onnx`)
+* `face_detection_yunet*.onnx` (e.g., `face_detection_yunet_2023mar.onnx` for YuNet face detection)
+* **Supporting Images Folder** *(optional, for `add_images.py`)*: defaults to `Supporting-images/` containing `image_index_clean.json` (and optional `blocked.txt` with one excluded filename per line).
 
-    # 3. render
-    python render_edit_plan.py video.mp4 plan.json --transcript transcript.json --music song.mp3
+## Usage
 
-No arguments = a file picker window opens (GUI mode).
+### 1. GUI Wizard (Recommended)
 
-Dry-run (check the plan, render nothing):
+```bash
+python sheetcut_gui.py
+```
 
-    python render_edit_plan.py video.mp4 plan.json --dry-run
+Follow the step-by-step wizard to generate the signal sheet, paste the AI's edit plan JSON, optionally add music/images/captions, and render the final video.
 
----
+### 2. Command Line Workflow
 
-## Notes & limits
+#### Step 1: Generate the Signal Sheet
 
-- The sheet is **measurements, not meaning** — no object/scene/emotion understanding.
-  The AI makes editing decisions from numbers (cuts, motion, faces, audio, speech).
-- **Music is analysed (loudness/tempo/sections), not "heard"** — the AI picks sensible
-  volume/ducking/fades from real numbers, but it can't judge musical taste or beat-match cuts.
-- No LUTs, colour wheels, masks, speed ramps, or AI effects (inpainting, background removal).
+```bash
+python video_signal_sheet.py input.mp4 [transcript.json] --out sheet.txt
+```
 
----
+If no video path is provided, a file picker dialog will open.
+
+**Options:**
+
+* `--sample-fps`: Frame sampling rate (`0` = automatic, up to 4 fps for short clips, min 0.4 fps)
+* `--threshold`: Scene-cut strength `0..1` (default: `0.36`)
+* `--min-shot`: Minimum shot length in seconds (default: `1.0`)
+* `--max-shot`: Split long shots every `N` seconds (`0` = never, default: `20.0`)
+* `--min-silence-ms`: Minimum silence duration (`0` = automatic: `350` ms, or `500` ms for videos > 1 hour)
+* `--transcript-unit`: `auto` | `ms` | `s`
+* `--max-chars`: Hard ceiling for sheet size (default: `100000`)
+* `--out`: Output `.txt` path (default: `<video_stem>_sheet.txt`)
+* `--save-json`: Also export raw metadata and shot boundaries as `.json`
+
+Paste the generated `.txt` file into your AI and ask it to return an edit plan JSON.
+
+#### Step 2: Render the Edit Plan
+
+```bash
+python render_edit_plan.py input.mp4 editplan.json --music track.mp3 --transcript transcript.json --out output.mp4
+```
+
+**Options:**
+
+* `--transcript`: Transcript file (`.json`, `.jsonl`, `.srt`, `.vtt`)
+* `--music`: Background music file (`.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.flac`)
+* `--out`: Output `.mp4` path
+* `--dry-run`: Validate the plan and print the clip table without rendering
+* `--keep-temp`: Keep intermediate clip/music temp files
+* `--tmp`: Custom directory for temporary render files
+
+#### Step 3: Match & Add Supporting Image Cards *(Optional)*
+
+Preview matched images for a transcript:
+
+```bash
+python image_matcher.py transcript.json --folder Supporting-images
+```
+
+Overlay image cards onto the rendered video (avoiding faces):
+
+```bash
+python add_images.py output.mp4 [transcript.json] --ass captions.ass --folder Supporting-images --preview
+```
+
+**Options:**
+
+* `--folder`: Path to the supporting images folder containing `image_index_clean.json`
+* `--ass`: `.ass` subtitle file (used to derive dialogue segments if no transcript is passed, and optionally burned in)
+* `--preview`: Preview mode
 
 ## License
 
-MIT 
+MIT
