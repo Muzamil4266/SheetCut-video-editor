@@ -73,6 +73,8 @@ class SheetCutApp(tk.Tk):
         self.progress_bar.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.progress_lbl = tk.Label(prog_frame, text="0%", width=5, anchor="e", bg="#1e1e1e", fg="#e0e0e0", font=("Segoe UI", 9, "bold"))
         self.progress_lbl.pack(side="right")
+        self.log_box = tk.Text(prog_frame.master, height=4, bg="#121212", fg="#9cdcfe", font=("Consolas", 8), relief="flat", state="disabled")
+        self.log_box.pack(fill="x", padx=12, pady=(0, 6))
 
         self.status = tk.Label(self, text="Ready", anchor="w", fg="#555", padx=16, pady=4)
         self.status.pack(fill="x")
@@ -95,7 +97,11 @@ class SheetCutApp(tk.Tk):
                 _dk(ch)
         self._dk=_dk
         self.rebuild_steps()
-        self.show_step(0)
+        if "--images" in sys.argv:
+            if hasattr(self, "want_images"): self.want_images.set(True)
+            self.show_step(len(self.steps)-2 if hasattr(self, "steps") else 5)
+        else:
+            self.show_step(0)
 
     def rebuild_steps(self):
         steps = ["options", "video", "sheet", "plan"]
@@ -174,30 +180,34 @@ class SheetCutApp(tk.Tk):
         self.want_music.trace_add("write", _upd); self.want_captions.trace_add("write", _upd); _upd()
 
     def ui_video(self):
-        self.header.config(text="Step 2 — Pick Video" + (" & Paste Transcript" if self.want_captions.get() else ""))
-
+        if not hasattr(self, "video_mode"): self.video_mode = tk.StringVar(value="transcript")
+        self.header.config(text="Step 2 — Pick Video & Choose Mode")
         row = tk.Frame(self.body)
-        row.pack(fill="x", pady=(6, 12))
+        row.pack(fill="x", pady=(6, 8))
         tk.Label(row, text="Pick the video you want to edit:", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-
         pick_row = tk.Frame(row)
         pick_row.pack(fill="x", pady=6)
         ttk.Entry(pick_row, textvariable=self.video_path).pack(side="left", fill="x", expand=True, padx=(0, 8))
         ttk.Button(pick_row, text="Pick Video...", command=self.pick_video).pack(side="right")
-
+        mode_box = tk.Frame(self.body)
+        mode_box.pack(fill="x", pady=(4, 8))
+        ttk.Radiobutton(mode_box, text="Pick video and paste transcript to generate sheet", variable=self.video_mode, value="transcript", command=lambda: self.show_step(self.step_idx)).pack(anchor="w", pady=2)
+        ttk.Radiobutton(mode_box, text="Pick video and paste the already generated sheet", variable=self.video_mode, value="sheet", command=lambda: self.show_step(self.step_idx)).pack(anchor="w", pady=2)
         self.transcript_box = None
-        if self.want_captions.get():
-            tk.Label(
-                self.body,
-                text="Paste your transcript JSON (or SRT/VTT) below:",
-                font=("Segoe UI", 10, "bold"),
-            ).pack(anchor="w", pady=(10, 4))
-            self.transcript_box = scrolledtext.ScrolledText(self.body, wrap="word", font=("Consolas", 10))
-            self.transcript_box.pack(fill="both", expand=True)
-            if self.transcript_text:
-                self.transcript_box.insert("1.0", self.transcript_text)
-
-        self.btn_next.config(text="Generate Sheet >")
+        self.existing_sheet_box = None
+        if self.video_mode.get() == "sheet":
+            tk.Label(self.body, text="Paste your already generated signal sheet below:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(8, 4))
+            self.existing_sheet_box = scrolledtext.ScrolledText(self.body, wrap="word", font=("Consolas", 9))
+            self.existing_sheet_box.pack(fill="both", expand=True)
+            if getattr(self, "sheet_text", "") : self.existing_sheet_box.insert("1.0", self.sheet_text)
+            self.btn_next.config(text="Use Sheet " + chr(62))
+        else:
+            if self.want_captions.get():
+                tk.Label(self.body, text="Paste your transcript JSON (or SRT/VTT) below:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(8, 4))
+                self.transcript_box = scrolledtext.ScrolledText(self.body, wrap="word", font=("Consolas", 10))
+                self.transcript_box.pack(fill="both", expand=True)
+                if self.transcript_text: self.transcript_box.insert("1.0", self.transcript_text)
+            self.btn_next.config(text="Generate Sheet " + chr(62))
 
     def ui_sheet(self):
         self.header.config(text="Step 3 — Signal Sheet (Copy to AI)")
@@ -241,27 +251,22 @@ class SheetCutApp(tk.Tk):
         self.btn_next.config(text="Render Video >")
 
     def ui_render(self):
-        self.header.config(text="Rendering Edited Video...")
-        self.log_box = scrolledtext.ScrolledText(self.body, wrap="word", font=("Consolas", 9), state="disabled")
-        self.log_box.pack(fill="both", expand=True)
-        if self.rendered_video and Path(self.rendered_video).exists():
-            self.append_log(f"Already rendered: {self.rendered_video}\n")
-            self.btn_next.config(text="Next >", state="normal")
-            self.status.config(text="Render complete.")
+        if not hasattr(self,"render_mode"): self.render_mode=tk.StringVar(value="render")
+        if not hasattr(self,"rv_var"): self.rv_var=tk.StringVar(value=self.rendered_video or "")
+        self.header.config(text="Render Video - Choose Mode")
+        mf=tk.Frame(self.body); mf.pack(fill="x",pady=(6,10))
+        ttk.Radiobutton(mf,text="Render the video",variable=self.render_mode,value="render",command=lambda:self.show_step(self.step_idx)).pack(anchor="w",pady=2)
+        ttk.Radiobutton(mf,text="Pick the already rendered video",variable=self.render_mode,value="existing",command=lambda:self.show_step(self.step_idx)).pack(anchor="w",pady=2)
+        if self.render_mode.get()=="existing":
+            tk.Label(self.body,text="Select already rendered video:",font=("Segoe UI",10,"bold")).pack(anchor="w",pady=(8,4))
+            r=tk.Frame(self.body); r.pack(fill="x",pady=4)
+            ttk.Entry(r,textvariable=self.rv_var).pack(side="left",fill="x",expand=True,padx=(0,8))
+            ttk.Button(r,text="Pick Video...",command=lambda:self.rv_var.set(filedialog.askopenfilename(filetypes=[("Video","*.mp4 *.mkv *.mov *.avi"),("All","*.*")]) or self.rv_var.get())).pack(side="right")
+            self.btn_next.config(text="Use Video "+chr(62))
         else:
-            self.set_busy(True, "Running render_edit_plan.py...")
-            threading.Thread(target=self._run_render_thread, daemon=True).start()
-
-    def ui_ass(self):
-        self.header.config(text="Generated Captions (.ass) — Review or Edit")
-        tk.Label(
-            self.body,
-            text="These captions were generated from your rendered video. Edit if needed before overlaying images:",
-        ).pack(anchor="w", pady=(0, 6))
-        self.ass_box = scrolledtext.ScrolledText(self.body, wrap="word", font=("Consolas", 9))
-        self.ass_box.pack(fill="both", expand=True)
-        self.ass_box.insert("1.0", self.ass_text)
-
+            self.btn_next.config(text="Render Video "+chr(62))
+            msg=("Already rendered: "+str(self.rendered_video)) if (self.rendered_video and Path(self.rendered_video).exists()) else "Click Render Video to run render_edit_plan.py."
+            tk.Label(self.body,text=msg,wraplength=700,justify="left").pack(anchor="w",pady=(8,4))
     def ui_images(self):
         self.header.config(text="Supporting Images — Pick Folder")
         f = tk.Frame(self.body, pady=18)
@@ -379,13 +384,22 @@ class SheetCutApp(tk.Tk):
             if not vp or not Path(vp).exists():
                 messagebox.showwarning("Missing video", "Please pick a valid video file first.")
                 return
+            if hasattr(self, "video_mode") and self.video_mode.get() == "sheet":
+                st = self.existing_sheet_box.get("1.0", "end-1c").strip() if getattr(self, "existing_sheet_box", None) else ""
+                if not st:
+                    messagebox.showwarning("Missing sheet", "Please paste your already generated signal sheet first.")
+                    return
+                self.sheet_text = st
+                if "plan" in self.steps: self.show_step(self.steps.index("plan"))
+                else: self.show_step(self.step_idx + 1)
+                return
             if self.want_captions.get():
                 self.transcript_text = self.transcript_box.get("1.0", "end-1c").strip()
                 if not self.transcript_text:
                     messagebox.showwarning("Missing transcript", "Please paste your transcript JSON (or uncheck Captions).")
                     return
             self.set_busy(True, "Generating signal sheet (video_signal_sheet.py)...")
-            self.set_progress(0, indeterminate=True)
+            self.set_progress(1, "Starting signal sheet...")
             threading.Thread(target=self._run_sheet_thread, daemon=True).start()
 
         elif name == "sheet":
@@ -409,9 +423,16 @@ class SheetCutApp(tk.Tk):
             self.show_step(self.step_idx + 1)
 
         elif name == "render":
-            if self.rendered_video and Path(self.rendered_video).exists():
-                self.show_step(self.step_idx + 1)
-
+            if getattr(self,"render_mode",None) and self.render_mode.get()=="existing":
+                rv=self.rv_var.get().strip()
+                if not rv or not Path(rv).exists(): messagebox.showwarning("Missing video","Pick a valid rendered video file."); return
+                self.rendered_video=rv
+                ac=Path(rv).with_suffix(".ass")
+                if ac.exists(): self.rendered_ass=str(ac); self.ass_text=ac.read_text(encoding="utf-8",errors="replace")
+                self.show_step(self.step_idx+1); return
+            if self.rendered_video and Path(self.rendered_video).exists(): self.show_step(self.step_idx+1); return
+            self.set_busy(True,"Running render_edit_plan.py...")
+            threading.Thread(target=self._run_render_thread,daemon=True).start()
         elif name == "ass":
             self.ass_text = self.ass_box.get("1.0", "end-1c")
             if self.rendered_ass:
@@ -433,7 +454,7 @@ class SheetCutApp(tk.Tk):
         if not self.want_captions.get() or not self.transcript_text:
             return None
         t = self.transcript_text.lstrip()
-        ext = ".json" if t.startswith(("{", "[")) else ".srt"
+        t_clean = t.lstrip(chr(0xfeff) + chr(32) + chr(9) + chr(13) + chr(10)); ext = '.json' if (t_clean.startswith((chr(123), chr(91))) or chr(34)+'start'+chr(34) in t_clean[:500]) else '.srt'
         out = self.tmp_dir / f"transcript{ext}"
         out.write_text(self.transcript_text, encoding="utf-8")
         return out
@@ -448,9 +469,20 @@ class SheetCutApp(tk.Tk):
                 cmd.append(str(tp))
             cmd += ["--out", str(sheet_out)]
 
-            res = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if res.returncode != 0 or not sheet_out.exists():
-                raise RuntimeError((res.stderr or res.stdout or "Failed to generate sheet.").strip())
+            proc = subprocess.Popen(cmd, cwd=str(BASE_DIR), env={**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1'}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', bufsize=1)
+            out_lines, pct = [], 2.0
+            for line in proc.stdout:
+                out_lines.append(line)
+                m = re.search(r'(\d+(?:\.\d+)?)\s*'+chr(37), line)
+                m2 = re.search(r'\b(\d+)\s*/\s*(\d+)\b', line)
+                if m: pct = max(pct, min(98.0, float(m.group(1))))
+                elif m2 and int(m2.group(2)) != 0: pct = max(pct, min(98.0, 100.0 * int(m2.group(1)) / int(m2.group(2))))
+                else: pct = min(97.0, pct + 0.5)
+                msg = line.strip()[:60] or 'Generating signal sheet...'
+                self.after(0, lambda v=pct, t=msg: self.set_progress(v, t))
+            proc.wait()
+            if proc.returncode != 0:
+                raise RuntimeError((''.join(out_lines[-20:]) or 'Failed to generate sheet.').strip())
 
             self.sheet_text = sheet_out.read_text(encoding="utf-8")
             self.after(0, lambda: (self.set_progress(100, "Signal sheet ready."), self.set_busy(False), self.show_step(self.step_idx + 1)))
@@ -472,7 +504,7 @@ class SheetCutApp(tk.Tk):
 
             proc = subprocess.Popen(
                 cmd,
-                cwd=str(BASE_DIR),
+                cwd=str(BASE_DIR), env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -530,7 +562,7 @@ class SheetCutApp(tk.Tk):
 
             proc = subprocess.Popen(
                 cmd,
-                cwd=str(BASE_DIR),
+                cwd=str(BASE_DIR), env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

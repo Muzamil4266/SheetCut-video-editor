@@ -199,7 +199,7 @@ def main():
             n += 1
         cmd = ["ffmpeg", "-y", "-v", "error", "-stats", "-i", str(video)]
         for c in cards:
-            cmd += ["-loop", "1", "-framerate", f"{meta['fps']:.3f}", "-t", f"{c['dur']:.3f}", "-i", str(c["png"])]
+            cmd += ['-loop', '1', '-framerate', f"{meta['fps']:.3f}", '-t', f"{c['dur']:.3f}", '-i', c['png'].name]
         ass_src = Path(ass_picked) if ass_picked else None
         ass_name = None
         if ass_src and ass_src.exists():
@@ -209,6 +209,8 @@ def main():
         cmd += ["-filter_complex", build_filter(cards, W, ass_name), "-map", "[vout]", "-map", "0:a?",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-c:a", "aac", "-b:a", "192k",
                 "-movflags", "+faststart", str(out)]
+        if '-filter_complex' in cmd:
+            _i = cmd.index('-filter_complex'); _fc = Path(tmp) / '_fc_script.txt'; _fc.write_text(cmd[_i+1], encoding='utf-8'); cmd[_i:_i+2] = ['-/filter_complex', '_fc_script.txt']
         if subprocess.run(cmd, cwd=tmp).returncode != 0:
             sys.exit("FFmpeg failed, see message above.")
         print("Done:", out)
