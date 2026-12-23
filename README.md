@@ -144,4 +144,4 @@ python add_images.py output.mp4 [transcript.json] --ass captions.ass --folder Su
 
 ## License
 
-No license file was detected in this repository. Add a `LICENSE` file if you plan to distribute this project.
+MIT
