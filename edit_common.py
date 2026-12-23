@@ -332,7 +332,6 @@ Cut on silence gaps (SIL lines) and speech boundaries (T lines / PAUSE list), no
   "color_grade": "cinematic",       // vivid|warm|cool|cinematic|pop|bw  or {"brightness":0.02,"contrast":1.1,"saturation":1.1,"gamma":1.0}
   "audio_cleanup": true, "normalize_audio_lufs": -14,
   "fade_out_end_ms": 800,
-  "captions": {"enabled": true, "style": "pop", "position": "bottom", "max_words": 4},   // style: pop|classic|box|karaoke ; position: bottom|center|top
  },
  "clips": [
   {"start": 12340, "end": 18900, "label": "hook",
@@ -344,7 +343,6 @@ Cut on silence gaps (SIL lines) and speech boundaries (T lines / PAUSE list), no
    "audio_cleanup": true, "audio_gain_db": 0, "mute_audio": false,
    "transition_in": "cut",           // cut | fade_150ms | dip_to_black | flash_100ms
    "text_overlays": [{"text": "Day 1", "offset_ms": 0, "duration_ms": 2000, "position": "top", "size": 64}],
-   "captions": true}                 // false = no captions on this clip
  ]
 }
 Rules: keep each clip >= 400 ms; end > start; max 400 clips; leave unused keys out; keep the user's requested total length.

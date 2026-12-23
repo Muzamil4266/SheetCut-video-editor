@@ -1185,7 +1185,7 @@ def speech_for(shot, items, mode):
 LEGEND = (
     "# LEGEND\n"
     "Shot line: Sxxx|m:ss.s-m:ss.s|ms0-ms1|cut=<strength 0-1>[,F=flags]|cam=<move>,st=<steadiness 0-1>,act=<subject motion L/M/H>,mc=<motion start/mid/end>\n"
-    "  |look=<BLK/DRK/MID/BRT>/l<luma 0-255> c<contrast> s<saturation> t<W warm/C cool/N> sh<sharpness> tx=<SMTH/RECT/RGHT/MOD/FLAT> v=<SKY/TOPB/BOTB/EV> ui=<screen-UI amount> sk=<skin%> fc=<busiest third L/C/R>/sf=<calmest edge T/B/L/R = caption-safe> [sc=<scene tags>] [txt=<top/mid/bot on-screen text>]\n"
+    "  |look=<BLK/DRK/MID/BRT>/l<luma 0-255> c<contrast> s<saturation> t<W warm/C cool/N> sh<sharpness> tx=<SMTH/RECT/RGHT/MOD/FLAT> v=<SKY/TOPB/BOTB/EV> ui=<screen-UI amount> sk=<skin%> fc=<busiest third L/C/R> [sc=<scene tags>] [txt=<top/mid/bot on-screen text>]\n"
     "  |G=lp:<GRID/CONV/HORZ/MIX/NONE>,hz=<horizon 0=top..1=bottom>,vp=(x,y),tilt=<deg, fix with rotate_deg = -tilt>\n"
     "  |D=p<parallax>,foe=<OUT=moving forward/IN/N>,b<moving blobs>|SIG=<WALK/DRV/SHOCK/PAN/ZOOM/SMTH/HND/STAT>|PAL=<top colours %>|LAY=<zone:colour/texture(area%)>\n"
     "  |SUBJ=x,y,<face/motion/edge> (0..1, use as crop.x / zoom.x) |FC=<faces>@x,y,h%|A=<VOX/MUS/WIND/NOISE/AMB/QUIET/DEAD>,<dB>,pk,sil<silent%>,h=<audio hit times>|WPM=<words/min>\n"
@@ -1356,7 +1356,7 @@ def shot_line(s, lab, level, wpm):
         look.append("ui=" + kf["ui"])
     if level == 0 or kf["skin"] >= 5:
         look.append(f"sk={kf['skin']}%")
-    look.append(f"fc={kf['focus']}/sf={kf['safe']}")
+    look.append(f"fc={kf['focus']}")
     if kf.get("scene") and level <= 1:
         look.append("sc=" + kf["scene"])
     if kf.get("txt"):
