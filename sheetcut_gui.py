@@ -135,12 +135,7 @@ class SheetCutApp(ctk.CTk):
         self.btn_next.pack(side="right")
 
         self.rebuild_steps()
-        if "--images" in sys.argv:
-            self.want_images.set(True)
-            self.rebuild_steps()
-            self.show_step(self.steps.index("images"))
-        else:
-            self.show_step(0)
+        self.show_step(0)
 
     def captions_only(self):
         return self.want_captions.get() and not self.want_music.get() and not self.want_images.get()
