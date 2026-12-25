@@ -210,4 +210,7 @@ def main():
 
 
 if __name__ == "__main__":
+    import os, sys
+    if os.environ.get("SHEETCUT_GUI") != "1":
+        sys.exit("Please start by running sheetcut_gui.py")
     main()

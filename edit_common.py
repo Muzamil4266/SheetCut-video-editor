@@ -775,3 +775,9 @@ def resolve_music_segments(segs, clips, total_ms, song_ms, default_song_start=0,
     for k in range(1, len(out)):
         out[k - 1]["b"] = out[k]["a"]
     return out
+
+
+if __name__ == "__main__":
+    import os, sys
+    if os.environ.get("SHEETCUT_GUI") != "1":
+        sys.exit("Please start by running sheetcut_gui.py")
