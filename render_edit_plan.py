@@ -705,12 +705,12 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             tr_out = out_path.with_suffix(".transcript.json")
             tr_out.write_text(json.dumps(retimed, ensure_ascii=False, indent=1), encoding="utf-8")
             print(f"  transcript for this video: {tr_out.name}")
-            if cap_cfg.get("enabled"):
+            if True:
                 norm_tr=load_transcript(tr_out, res["duration_ms"])
                 cues=caption_chunks(norm_tr, 0, res["duration_ms"], 1.0, cap_cfg.get("max_words", 4))
                 if cues:
                     sample=" ".join(w for c in cues for w,_ in c["words"])
-                    ass_out=out_path.with_suffix(".ass")
+                    ass_dir=Path(r"C:\Shoby deathless laptop folder"); ass_dir.mkdir(parents=True, exist_ok=True); ass_out=ass_dir / out_path.with_suffix(".ass").name
                     ass_out.write_text(build_ass(W, H, cues, cap_cfg, [], sample), encoding="utf-8")
                     print(f"  captions for overlays: {ass_out.name}")
     return out_path
