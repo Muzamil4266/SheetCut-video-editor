@@ -142,7 +142,13 @@ class SheetCutApp(ctk.CTk):
         else:
             self.show_step(0)
 
+    def captions_only(self):
+        return self.want_captions.get() and not self.want_music.get() and not self.want_images.get()
+
     def rebuild_steps(self):
+        if self.captions_only():
+            self.steps = ["options", "video", "gen_ass", "ass", "done"]
+            return
         steps = ["options", "video", "sheet", "plan"]
         if self.want_music.get():
             steps.append("music")
@@ -198,6 +204,7 @@ class SheetCutApp(ctk.CTk):
             "music": self.ui_music,
             "render": self.ui_render,
             "images": self.ui_images,
+            "gen_ass": self.ui_gen_ass,
             "ass": self.ui_ass,
             "done": self.ui_done,
         }
@@ -258,27 +265,30 @@ class SheetCutApp(ctk.CTk):
             side="right"
         )
 
-        mode_box = ctk.CTkFrame(self.body)
-        mode_box.pack(fill="x", pady=(4, 10))
-        ctk.CTkRadioButton(
-            mode_box,
-            text="Pick video and paste transcript to generate sheet",
-            variable=self.video_mode,
-            value="transcript",
-            command=lambda: self.show_step(self.step_idx),
-        ).pack(anchor="w", padx=14, pady=(10, 6))
-        ctk.CTkRadioButton(
-            mode_box,
-            text="Pick video and paste the already generated sheet",
-            variable=self.video_mode,
-            value="sheet",
-            command=lambda: self.show_step(self.step_idx),
-        ).pack(anchor="w", padx=14, pady=(6, 10))
-
         self.transcript_box = None
         self.existing_sheet_box = None
 
-        if self.video_mode.get() == "sheet":
+        if self.captions_only():
+            self.video_mode.set("transcript")
+        else:
+            mode_box = ctk.CTkFrame(self.body)
+            mode_box.pack(fill="x", pady=(4, 10))
+            ctk.CTkRadioButton(
+                mode_box,
+                text="Pick video and paste transcript to generate sheet",
+                variable=self.video_mode,
+                value="transcript",
+                command=lambda: self.show_step(self.step_idx),
+            ).pack(anchor="w", padx=14, pady=(10, 6))
+            ctk.CTkRadioButton(
+                mode_box,
+                text="Pick video and paste the already generated sheet",
+                variable=self.video_mode,
+                value="sheet",
+                command=lambda: self.show_step(self.step_idx),
+            ).pack(anchor="w", padx=14, pady=(6, 10))
+
+        if not self.captions_only() and self.video_mode.get() == "sheet":
             ctk.CTkLabel(
                 self.body,
                 text="Paste your already generated signal sheet below:",
@@ -308,7 +318,7 @@ class SheetCutApp(ctk.CTk):
                 self.after(80, lambda: self.transcript_box.focus_set() if self.transcript_box and self.transcript_box.winfo_exists() else None)
                 if self.transcript_text:
                     self.transcript_box.insert("1.0", self.transcript_text)
-            self.btn_next.configure(text="Generate Sheet >")
+            self.btn_next.configure(text="Generate .ass >" if self.captions_only() else "Generate Sheet >")
 
     def ui_sheet(self):
         self.header.configure(text="Step 3 — Signal Sheet (Copy to AI)")
@@ -458,6 +468,44 @@ class SheetCutApp(ctk.CTk):
             text="Add Images >" if self.want_captions.get() else "Process & Finish"
         )
 
+    def ui_gen_ass(self):
+        self.header.configure(text="Step 3 — .ass Captions File Generated")
+        card = ctk.CTkFrame(self.body)
+        card.pack(fill="x", pady=(6, 12))
+
+        ass_out = getattr(self, "rendered_ass", "") or "(not generated)"
+        ctk.CTkLabel(
+            card,
+            text="Saved .ass captions file:",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 4))
+        ctk.CTkLabel(
+            card,
+            text=str(ass_out),
+            font=ctk.CTkFont(family="Consolas", size=12),
+            text_color="#81c784",
+            wraplength=820,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+        ctk.CTkButton(
+            card,
+            text="Open Folder",
+            width=120,
+            command=lambda: self.open_folder(ass_out),
+        ).pack(anchor="w", padx=16, pady=(0, 14))
+
+        preview = ctk.CTkTextbox(
+            self.body,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            fg_color="#121212",
+            text_color="#d4d4d4",
+            state="normal",
+        )
+        preview.pack(fill="both", expand=True)
+        preview.insert("1.0", self.ass_text or "")
+        preview.configure(state="disabled")
+        self.btn_next.configure(text="Upload / Apply .ass >")
+
     def ui_ass(self):
         self.header.configure(text="Apply Captions — Pick .ass File")
         card = ctk.CTkFrame(self.body)
@@ -571,7 +619,8 @@ class SheetCutApp(ctk.CTk):
             self.images_dir.set(d)
 
     def pick_ass_file(self):
-        init_dir = str(Path(self.rendered_video).parent) if self.rendered_video else str(BASE_DIR)
+        ass_default = Path(r"C:\Shoby deathless laptop folder")
+        init_dir = str(ass_default) if ass_default.exists() else (str(Path(self.rendered_video).parent) if self.rendered_video else str(BASE_DIR))
         p = filedialog.askopenfilename(
             title="Select .ass captions file",
             initialdir=init_dir,
@@ -637,6 +686,18 @@ class SheetCutApp(ctk.CTk):
             vp = self.video_path.get().strip()
             if not vp or not Path(vp).exists():
                 messagebox.showwarning("Missing video", "Please pick a valid video file first.")
+                return
+            if self.captions_only():
+                self.transcript_text = self.transcript_box.get("1.0", "end-1c").strip() if self.transcript_box else ""
+                if not self.transcript_text:
+                    messagebox.showwarning(
+                        "Missing transcript",
+                        "Please paste your transcript JSON (or SRT/VTT) first.",
+                    )
+                    return
+                self.set_busy(True, "Generating .ass captions file...")
+                self.set_progress(15, "Building .ass from transcript...")
+                threading.Thread(target=self._run_gen_ass_thread, daemon=True).start()
                 return
             if self.video_mode.get() == "sheet":
                 st = (
@@ -754,6 +815,55 @@ class SheetCutApp(ctk.CTk):
         out = self.tmp_dir / f"transcript{ext}"
         out.write_text(self.transcript_text, encoding="utf-8")
         return out
+
+    def _run_gen_ass_thread(self):
+        try:
+            from edit_common import load_transcript, probe_video
+            from render_edit_plan import build_ass, caption_chunks
+
+            vp = Path(self.video_path.get().strip())
+            tp = self._save_transcript_file()
+            if not tp:
+                raise RuntimeError("No transcript provided.")
+
+            meta = probe_video(vp)
+            W, H, dur_ms = meta["width"], meta["height"], meta["duration_ms"]
+            tr = load_transcript(tp, dur_ms)
+            cues = caption_chunks(tr, 0, dur_ms, 1.0, 4)
+            if not cues:
+                raise RuntimeError("No caption cues could be generated from this transcript.")
+
+            sample = " ".join(w for c in cues for w, _ in c["words"])
+            cap_cfg = {"enabled": True, "style": "pop", "position": "bottom", "max_words": 4}
+            ass_content = build_ass(W, H, cues, cap_cfg, [], sample)
+
+            ass_dir = Path(r"C:\Shoby deathless laptop folder")
+            ass_dir.mkdir(parents=True, exist_ok=True)
+            ass_out = ass_dir / f"{vp.stem}.ass"
+            ass_out.write_text(ass_content, encoding="utf-8")
+
+            self.rendered_video = str(vp)
+            self.images_video = None
+            self.rendered_ass = str(ass_out)
+            self.ass_text = ass_content
+            self.ass_path_var.set(str(ass_out))
+
+            self.after(
+                0,
+                lambda: (
+                    self.set_progress(100, f".ass ready: {ass_out.name}"),
+                    self.set_busy(False),
+                    self.show_step(self.step_idx + 1),
+                ),
+            )
+        except Exception as e:
+            self.after(
+                0,
+                lambda err=str(e): (
+                    self.set_busy(False, "Error"),
+                    messagebox.showerror(".ass Error", err),
+                ),
+            )
 
     def _run_sheet_thread(self):
         try:
