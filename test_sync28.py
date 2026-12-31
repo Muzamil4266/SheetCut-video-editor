@@ -21,8 +21,8 @@ class Sync(unittest.TestCase):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root=Path(tmp.name)
-        self.row=line([('a',500,620),('light',660,800),('bulb',800,1100),('city',3000,3600)])
-        self.cues=caption_chunks([self.row],0,5000,1.,4)
+        self.row=line([('a',500,620),('light',660,800),('bulb',800,1100),('city',6000,6600)])
+        self.cues=caption_chunks([self.row],0,10000,1.,4)
         self.ass=self.root/'test.ass'
         self.ass.write_text(build_ass(640,360,self.cues,dict(position='top'),[],'sample'),encoding='utf8')
 
@@ -35,7 +35,7 @@ class Sync(unittest.TestCase):
         (self.root/'image_index_clean.json').write_text(json.dumps(rows))
 
     def test_sync(self):
-        self.assertEqual([(x['s'],x['e']) for x in self.cues],[(500,660),(660,800),(800,1100),(3000,3600)])
+        self.assertEqual([(x['s'],x['e']) for x in self.cues],[(500,660),(660,800),(800,1100),(6000,6600)])
         self.assertEqual([r['text'] for r in load_ass_transcript(self.ass)],['a','light','bulb','city'])
         self.assertIn(',2,38,38,36,1',self.ass.read_text())
 
@@ -53,11 +53,11 @@ class Sync(unittest.TestCase):
 
     def test_matching(self):
         self.library()
-        found,_=match([self.row],5000,self.root)
-        self.assertEqual([(c['file'],c['t']) for c in found],[('lamp.jpg',660),('town.jpg',3000)])
+        found,_=match([self.row],10000,self.root)
+        self.assertEqual([(c['file'],c['t']) for c in found],[('lamp.jpg',660),('town.jpg',6000)])
         self.assertEqual(match([line([('fire',100,300),('ethics',600,900)])],5000,self.root)[0],[])
         (self.root/'blocked.txt').write_text('lamp.jpg')
-        self.assertEqual(len(match([self.row],5000,self.root)[0]),1)
+        self.assertEqual(len(match([self.row],10000,self.root)[0]),1)
 
     def test_face(self):
         for h,w in ((360,640),(640,360)):
@@ -70,8 +70,8 @@ class Sync(unittest.TestCase):
 
     def test_render(self):
         self.library()
-        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=black:s=640x360:r=25:d=5',
-                        '-f','lavfi','-i','anullsrc=r=48000:cl=stereo:d=5','-c:v','libx264','-c:a','aac','test.mp4'],
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=black:s=640x360:r=25:d=10',
+                        '-f','lavfi','-i','anullsrc=r=48000:cl=stereo:d=10','-c:v','libx264','-c:a','aac','test.mp4'],
                        check=True,cwd=self.root)
         subprocess.run([sys.executable,str(Path(__file__).resolve().with_name('add_images.py')),'test.mp4',
                         '--folder',str(self.root),'--ass',str(self.ass)],cwd=self.root,
@@ -83,13 +83,13 @@ class Sync(unittest.TestCase):
             if not ok:break
             t=idx*40
             if idx==0:print('Rendered',f.shape)
-            self.assertEqual(bool(f[260:].max()>110),500<=t<1100 or 3000<=t<3600,t)
+            self.assertEqual(bool(f[260:].max()>110),500<=t<1100 or 6000<=t<6600,t)
             self.assertEqual(bool(f[:250,:240,2].max()>140),660<=t<2660,t)
-            self.assertEqual(bool(f[:250,400:,1].max()>140),3000<=t<5000,t)
+            self.assertEqual(bool(f[:250,400:,1].max()>140),6000<=t<8000,t)
             self.assertLess(f[:250,260:380].max(),50)
             idx+=1
         cap.release()
-        self.assertEqual(idx,125)
+        self.assertEqual(idx,250)
 
     def test_phone_words(self):
         src=self.root/'phone.json'
@@ -114,5 +114,5 @@ class Sync(unittest.TestCase):
             (self.root/filename).touch()
             rows.append(dict(file=filename,strong=['random'+str(i)],usable=True,weak=['lamp']))
         index.write_text(json.dumps(rows))
-        picks,_=match([self.row],5000,self.root)
+        picks,_=match([self.row],10000,self.root)
         self.assertEqual([p['file'] for p in picks],['lamp.jpg','town.jpg'])

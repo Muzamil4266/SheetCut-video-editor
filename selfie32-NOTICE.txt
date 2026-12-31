@@ -1,0 +1,5 @@
+Google MediaPipe Selfie Segmentation (general model)
+Source: MediaPipe 0.10.21 Python wheel, mediapipe/modules/selfie_segmentation/selfie_segmentation.tflite
+Apache License 2.0, included in selfie32-LICENSE.txt.
+Modified for SheetCut. Converted to ONNX opset 13 with NCHW layout,
+float32 weights and an equivalent ConvTranspose for the custom output operator.

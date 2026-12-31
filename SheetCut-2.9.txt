@@ -1,0 +1,44 @@
+SheetCut 2.9 | Windows x64 incremental update for 2.8
+Close SheetCut. Extract the files directly into the project folder.
+Keep the installed Python packages, YuNet model, FFmpeg with libass, image index
+and existing images. No extra transcription model or compiler needed.
+Test with python -m unittest test_sync28 test_editor29
+Launch with python sheetcut_gui.py
+
+Start a fresh render and paste your original source transcript even when
+using a prebuilt signal sheet. Select the supporting images folder and the
+new ASS when prompted. Leave ASS blank to skip captions. A pre-rendered
+video requires a transcript or ASS already timed to that edit.
+
+Penny Notes integer start/end values are milliseconds. Sentence-only times
+are estimates for individual words. Quiet gaps, word lengths and neighbouring
+timestamps help. Consecutive zero-duration entries at the end of a video
+can share the preceding sentence's interval. Review warnings and listen
+to those sections. Missing text cannot be recovered from timestamps.
+Prefer absolute word times from the phone if available, for example
+[{"start":50,"end":900,"text":"My phone","words":[{"word":"My","start":50,"end":260},{"word":"phone","start":300,"end":900}]}]
+ASS rounds up to 10 ms. Visible changes depend on frame boundaries.
+Cuts keep the word whose midpoint lies in a retained clip. Muted speech
+and removed material are excluded. Captions remain at bottom center.
+
+Supporting images target one card per five-second window, on a relevant
+word. Lookup uses index tags, phrase and context scores, related English
+topics, description keywords, and duplicate penalties. There is no
+online search. Coverage depends on metadata. Silence, missing relevant
+tags, unreadable files, crowded frames or closely spaced words may reduce
+the count. The log shows chosen words, times, placements and totals.
+Face checks cover the proposed interval at reduced resolution. Missed faces
+are possible. Check fast motion and profile faces before publishing.
+
+The final image and ASS pass shares one encode. Existing AAC is copied in
+this pass. FFmpeg/x264 handles native encoding with veryfast as the new
+default. File size can change. editor29.dll is built from editor29.cpp
+for Windows x64. It handles card rasterization, audio metering, gain
+calculation and sample interpolation. Keep it beside native29.py.
+The music mix uses 100 ms windows across the edited track and selected
+music. Speech target is half RMS amplitude, subject to smoothing, peak
+limits, gain cap and fades. The original audio may include other sounds.
+No vocal separation. Without transcript, energy guides speech detection.
+Automatic leveling takes priority over fixed music volume and duck curves.
+Allow roughly 23 MB per minute extra temporary space for stereo PCM,
+plus normal render segments and output files.

@@ -1768,6 +1768,8 @@ def main():
     speech = []
     if tp:
         speech = load_transcript(tp, meta["duration_ms"], args.transcript_unit)
+        from speech28 import prepare
+        speech = prepare(speech,vp,meta['has_audio'])
 
     sfps = args.sample_fps if args.sample_fps > 0 else auto_sample_fps(meta["duration_s"])
     global _TAGGER

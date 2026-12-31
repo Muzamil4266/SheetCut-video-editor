@@ -1,0 +1,26 @@
+SheetCut 3.0 | Windows x64 | apply over 2.9
+Close SheetCut and extract into your existing project folder.
+Keep your existing models, FFmpeg, Python packages and 2.9 native renderer.
+Run python -m unittest test_alignment30 test_sync28 test_editor29
+Then run python sheetcut_gui.py
+
+Paste the ORIGINAL Penny Notes export and use the corresponding original video.
+Regenerate the sheet and ASS so the plan and images follow the updated times.
+The original phone transcript and source video are left alone.
+For an already rendered video, use only timing files matched to that edit.
+
+The C++ scanner reads mono audio in 10 ms windows. Python uses the pause
+map, local speaking rate and text lengths to adjust unusually fast clusters
+and neighbouring stretched sentences. Provided valid word times are retained.
+The adjusted source timing drives the signal sheet and edit plan renderer.
+The renderer exports a retimed transcript for images and bottom-center ASS.
+Look for .alignment.txt beside the rendered video, or beside the ASS in
+captions-only mode. Its times refer to the original video.
+The report contains review hints. Noise and music can trigger them. No
+recognition model is used. Words missing from the input remain missing.
+The engine estimates word onsets and can misalign phrases. Review cuts,
+rapid speech, and noisy recordings. Nearby words can share a display cue
+where frame rate limits visibility. The guarantee is limited by estimated
+FPS on variable frame rate input and by available time on very short clips.
+Native build from align30.cpp uses a freestanding x64 DLL with no entry point.
+Linux testing: g++ -O3 -fPIC -shared align30.cpp -o align30.so

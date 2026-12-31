@@ -1,0 +1,26 @@
+SheetCut 3.2 | Windows x64 | incremental update over SheetCut 3.1
+
+Exit SheetCut. Extract the ZIP in the folder containing sheetcut_gui.py.
+Keep the existing ONNX Runtime, OpenCV, Pillow, NumPy, FFmpeg with libass,
+YuNet model, native DLLs and indexed Supporting-images folder.
+No MediaPipe installation or model download is needed.
+Run python -m unittest test_background32 test_images31
+Then run python sheetcut_gui.py
+
+Enable supporting images and use Image placement in the images step.
+Adaptive picks once per matched cue from face position, size and photo shape.
+Upper background fills the upper part and fades out before the bottom 37.5%.
+Full background fills behind the person. Photos are center-cropped to fill.
+Classic cards restores the previous placement and bypasses segmentation.
+The previous face-safe card logic is used when a distinct person cannot be
+confirmed. It can still skip a cue if no card fits. In a background cue a
+lost mask hides the photo for that frame. Fast movement, hair, occlusion and
+unusual camera angles can produce edge artifacts. All segmented people may
+stay in front. This is not active speaker identification.
+
+The original ASS is rendered last when enabled. For existing captions already
+burned into the original video, choose Upper background if the text is near
+the bottom. Full background can replace pixels of embedded text.
+The effect runs on matched intervals only. Original word matching, timing,
+caption generation and music are unchanged. Temporary compressed masks are
+stored in the system temporary directory until the render exits.

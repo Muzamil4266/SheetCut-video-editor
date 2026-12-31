@@ -37,6 +37,7 @@ class SheetCutApp(ctk.CTk):
         # User choices & state
         self.want_music = tk.BooleanVar(value=True)
         self.want_captions = tk.BooleanVar(value=True)
+        self.placement = tk.StringVar(value="Adaptive")
         self.want_images = tk.BooleanVar(value=True)
 
         self.video_path = tk.StringVar(value="")
@@ -221,7 +222,7 @@ class SheetCutApp(ctk.CTk):
 
         ctk.CTkSwitch(
             card,
-            text="Want Music in video  (picked at render stage, looped, 1/2 speaker volume)",
+            text="Want Music in video  (adaptive music level during speech)",
             variable=self.want_music,
             font=ctk.CTkFont(family="Segoe UI", size=13),
         ).pack(anchor="w", padx=20, pady=10)
@@ -362,7 +363,7 @@ class SheetCutApp(ctk.CTk):
 
         ctk.CTkLabel(
             card,
-            text="Select the background music file (loops from 0:00 at 1/2 speaker volume):",
+            text="Select the background music file (adaptive, targets half the voice RMS):",
             font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
         ).pack(anchor="w", padx=16, pady=(16, 10))
 
@@ -464,6 +465,11 @@ class SheetCutApp(ctk.CTk):
                     self.append_log("Image timing file: "+f,widget=self.img_log)
             self.image_timing=""
             ctk.CTkButton(card,text="Pick timing for this video (ASS or transcript)",command=pick_timing).pack(anchor="w",padx=16,pady=6)
+        style=ctk.CTkFrame(card,fg_color="transparent")
+        style.pack(fill="x",padx=16,pady=(0,10))
+        ctk.CTkLabel(style,text="Image placement").pack(side="left",padx=(0,12))
+        ctk.CTkOptionMenu(style,variable=self.placement,width=215,
+            values=["Adaptive","Upper background","Full background","Classic cards"]).pack(side="left")
         self.img_log = ctk.CTkTextbox(
             self.body,
             font=ctk.CTkFont(family="Consolas", size=11),
@@ -474,7 +480,7 @@ class SheetCutApp(ctk.CTk):
         self.img_log.pack(fill="both", expand=True)
 
         self.btn_next.configure(
-            text="Add Images >" if self.want_captions.get() else "Process & Finish"
+            text="Next: Captions >" if self.want_captions.get() else "Process & Finish"
         )
 
     def ui_gen_ass(self):
@@ -722,6 +728,9 @@ class SheetCutApp(ctk.CTk):
                     return
                 if self.transcript_box is not None:
                     self.transcript_text=self.transcript_box.get("1.0","end-1c").strip()
+                if (self.want_images.get() or self.want_captions.get()) and not self.transcript_text:
+                    messagebox.showwarning("Missing timing","Paste the original timed transcript with the sheet.")
+                    return
                 self.sheet_text = st
                 self.show_step(self.steps.index("plan") if "plan" in self.steps else self.step_idx + 1)
                 return
@@ -794,11 +803,20 @@ class SheetCutApp(ctk.CTk):
                     "Missing video", "No rendered video selected. Go back to Render step first."
                 )
                 return
+            if self.want_captions.get():
+                self.images_video=None
+                self.show_step(self.step_idx+1)
+                return
             self.set_busy(True, "Running add_images.py...")
             threading.Thread(target=self._run_images_thread, daemon=True).start()
 
         elif name == "ass":
             ass_picked = self.ass_path_var.get().strip()
+            if "images" in self.steps and (not ass_picked or Path(ass_picked).is_file()):
+                self.img_log=self.ass_log
+                self.set_busy(True,"Rendering images and captions...")
+                threading.Thread(target=self._run_images_thread,daemon=True).start()
+                return
             if not ass_picked:
                 # User intentionally left .ass blank — do NOT apply captions
                 self.final_video = self.images_video or self.rendered_video
@@ -845,9 +863,13 @@ class SheetCutApp(ctk.CTk):
             meta = probe_video(vp)
             W, H, dur_ms = meta["width"], meta["height"], meta["duration_ms"]
             tr = load_transcript(tp, dur_ms)
+            if any(r.get("estimated") for r in tr):
+                self.after(0,lambda:messagebox.showwarning("Check caption timing",
+                    "Some timestamps were incomplete. SheetCut estimated the affected times. Review those sections."))
             from speech28 import prepare
-            tr=prepare(tr,vp,meta["has_audio"])
-            cues = caption_chunks(tr, 0, dur_ms, 1.0, 4)
+            notes=[]
+            tr=prepare(tr,vp,meta["has_audio"],notes)
+            cues = caption_chunks(tr, 0, dur_ms, 1.0, 4,meta["fps"])
             if not cues:
                 raise RuntimeError("No caption cues could be generated from this transcript.")
 
@@ -860,6 +882,11 @@ class SheetCutApp(ctk.CTk):
             ass_out = ass_dir / f"{vp.stem}.ass"
             ass_out.write_text(ass_content, encoding="utf-8")
 
+            from timing30 import write_review
+            write_review(ass_out,notes)
+            if notes:
+                msg="Review the .alignment.txt beside the ASS.\n"+"\n".join(notes[:4])
+                self.after(0,lambda m=msg:messagebox.showinfo("Transcript timing",m))
             self.rendered_video = str(vp)
             self.images_video = None
             self.rendered_ass = str(ass_out)
@@ -950,6 +977,7 @@ class SheetCutApp(ctk.CTk):
         try:
             vp = Path(self.video_path.get().strip())
             generated_ass = None
+            timing_warning=False
             plan_file = self.tmp_dir / "editplan.json"
             plan_file.write_text(self.editplan_text, encoding="utf-8")
             tp = self._save_transcript_file()
@@ -989,6 +1017,8 @@ class SheetCutApp(ctk.CTk):
                     self.after(0, lambda: self.set_progress(93, "Building music bed..."))
                 elif line.startswith("[final]"):
                     self.after(0, lambda: self.set_progress(95, "Joining clips & normalizing audio..."))
+                if line.startswith("[alignment]") or "collapsed caption times" in line or "incomplete word timings" in line:
+                    timing_warning=True
                 if line.startswith("ASS ready: "):
                     generated_ass = line.split("ASS ready: ",1)[1].strip()
                 if line.startswith("Done: "):
@@ -999,6 +1029,9 @@ class SheetCutApp(ctk.CTk):
                 raise RuntimeError("render_edit_plan.py failed. Check the log above.")
 
             self.rendered_video = out_file
+            if timing_warning:
+                self.after(0,lambda:messagebox.showwarning("Check timing",
+                    "Review the timing warnings in the log and the .alignment.txt beside the rendered video."))
             self.rendered_ass = generated_ass
             self.ass_path_var.set(generated_ass or "")
             if not self.want_images.get() and not self.want_captions.get():
@@ -1040,9 +1073,9 @@ class SheetCutApp(ctk.CTk):
                 cmd.append(str(self._save_transcript_file()))
             elif not rv.with_suffix(".ass").exists():
                 raise RuntimeError("Choose a transcript or ASS timed to this rendered video in the images step.")
-            cmd += ["--folder", str(folder)]
-            # Intentionally do NOT pass --ass here; captions are applied only
-            # in the dedicated Apply Captions step if the user picks an .ass file.
+            cmd += ["--folder", str(folder),"--placement",self.placement.get().split()[0].lower()]
+            if self.want_captions.get() and self.ass_path_var.get().strip():
+                cmd+=["--ass",self.ass_path_var.get().strip()]
 
             proc = subprocess.Popen(
                 cmd,
@@ -1061,6 +1094,7 @@ class SheetCutApp(ctk.CTk):
                 errors="replace",
                 bufsize=1,
             )
+            placed=True
             out_file = None
             dur_s = 0.0
             try:
@@ -1077,6 +1111,7 @@ class SheetCutApp(ctk.CTk):
                     cur = int(mt.group(1)) * 3600 + int(mt.group(2)) * 60 + float(mt.group(3))
                     pv = min(99.0, (cur / dur_s) * 100.0)
                     self.after(0, lambda v=pv: self.set_progress(v))
+                if line.startswith("Wanted ") and "placed 0." in line:placed=False
                 if line.startswith("Done: "):
                     out_file = line.split("Done: ", 1)[1].strip()
             proc.wait()
@@ -1084,14 +1119,16 @@ class SheetCutApp(ctk.CTk):
             if proc.returncode != 0:
                 raise RuntimeError("add_images.py failed. Check the log above.")
 
+            if not placed:
+                self.after(0,lambda: messagebox.showwarning("No images placed",
+                    "No relevant, readable image fit safely. Check image metadata, timing and face coverage."))
             self.images_video = out_file or str(rv)
-            if not self.want_captions.get():
-                self.final_video = self.images_video
+            self.final_video = self.images_video
 
             self.after(
                 0,
                 lambda: (
-                    self.set_progress(100, "Supporting images added!" if out_file else "No suitable image placement found. Video unchanged."),
+                    self.set_progress(100, "Overlay render complete." if out_file else "No suitable image placement found. Video unchanged."),
                     self.set_busy(False),
                     self.show_step(self.step_idx + 1),
                 ),
@@ -1132,7 +1169,7 @@ class SheetCutApp(ctk.CTk):
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "fast",
+                    "veryfast",
                     "-crf",
                     "18",
                     "-c:a",

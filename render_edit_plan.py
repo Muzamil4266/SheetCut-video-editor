@@ -144,18 +144,6 @@ def build_music_bed(song, segs, total_s, tmp):
     return bed
 
 
-def measure_rms(path, ranges_ms=None):
-    import numpy as np
-    raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-f", "f32le", "-ac", "1", "-ar", "16000", "-"])
-    a = np.frombuffer(raw, dtype=np.float32)
-    if ranges_ms:
-        parts = [a[max(0, int(s * 16)):min(a.size, int(e * 16))] for s, e in ranges_ms if e > s]
-        parts = [x for x in parts if x.size > 0]
-        if parts:
-            a = np.concatenate(parts)
-    return float(np.sqrt(np.mean(a * a))) if a.size else 0.0
-
-
 def eq_filter(grade):
     if not grade:
         return None
@@ -188,9 +176,9 @@ def pick_font(text_sample, requested):
     return "Arial"
 
 
-def caption_chunks(transcript, c_start, c_end, speed, max_words):
+def caption_chunks(transcript, c_start, c_end, speed, max_words, fps=30):
     from speech28 import progressive
-    return progressive(transcript,c_start,c_end,speed,max_words,ass_escape)
+    return progressive(transcript,c_start,c_end,speed,max_words,ass_escape,fps)
 
 
 def build_ass(W, H, caption_cues, cap_cfg, overlays, sample_text):
@@ -517,12 +505,13 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
 
     total_out = sum((c["end_ms"] - c["start_ms"]) / 1000.0 / c["speed"] for c in clips)
     music_segs = []
-    if False: pass
+    if bgm_path and bgm.get('segments'):
+        song_ms=probe_audio(bgm_path)['duration_ms']
+        music_segs=resolve_music_segments(bgm['segments'],clips,total_out*1000,song_ms,bgm.get('start_ms',0),warns)
     print(f"\nVideo : {video.name}  {meta['width']}x{meta['height']} {meta['fps']:.2f}fps {fmt_clock(meta['duration_ms'], False)}  audio={'yes' if meta['has_audio'] else 'no'}")
     print(f"Output: {W}x{H} {fps:.2f}fps crf{g['crf']} fit={g['fit']}  clips={len(clips)}  length~{fmt_clock(total_out * 1000, False)}")
     if bgm_path:
-        print(f"Music : {Path(bgm_path).name}  start={bgm.get('start_ms', 0)}ms vol={bgm.get('volume', 0.14):.2f} duck={'yes' if bgm.get('duck', True) else 'no'} "
-              f"loop={'yes' if bgm.get('loop', True) else 'no'} curve={len(bgm.get('volume_curve') or [])} pts")
+        print(f"Music : {Path(bgm_path).name} adaptive mix")
     if music_segs:
         print(f"Music plan: {len(music_segs)} segment(s) over the whole video (song {fmt_clock(song_ms, False)})")
         for k, m in enumerate(music_segs, 1):
@@ -544,7 +533,8 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
         return None
 
     from speech28 import prepare
-    spoken=prepare(spoken,video,meta['has_audio'])
+    notes=[]
+    spoken=prepare(spoken,video,meta['has_audio'],notes)
     out_path = unique_path(Path(out_path).resolve() if out_path else video.with_name(video.stem + g["output_suffix"]))
     tmp = Path(tempfile.mkdtemp(prefix="penny_render_", dir=str(tmp_root) if tmp_root else None))
     t0 = time.time()
@@ -582,15 +572,8 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
         print("[final] joining clips + audio ...")
 
         if bgm_path:
-            bgm = {"start_ms": 0, "loop": True, "duck": False, "volume": 0.50, "fade_in_ms": 0, "fade_out_ms": 0}
-            if meta["has_audio"]:
-                ranges = [(seg["s"], seg["e"]) for seg in spoken] if spoken else None
-                sp_rms = measure_rms(video, ranges)
-                mu_rms = measure_rms(bgm_path)
-                if sp_rms > 1e-5 and mu_rms > 1e-5:
-                    auto_vol = max(0.01, min(4.0, (sp_rms / 2.0) / mu_rms))
-                    bgm["volume"] = auto_vol
-                    print(f"[music] speech_rms={sp_rms:.4f}, music_rms={mu_rms:.4f}, target(1/2)={sp_rms / 2.0:.4f} -> volume={auto_vol:.3f} (loop=on, duck=off)")
+            from native29 import prepare_music
+            bgm_path=prepare_music(tmp,bgm_path,total,bgm,retimed,mute_ranges)
 
         def final_cmd(use_norm, measure=False, measured=None):
             norm = f"loudnorm=I={lufs}:TP=-1.5:LRA=11" if use_norm else "anull"
@@ -601,28 +584,13 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
                 norm += ":print_format=json"
             base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info" if measure else "error", "-f", "concat", "-safe", "0", "-i", "list.txt"]
             if bgm_path:
-                vol = float(bgm.get("volume", 0.30))
-                base_expr = music_volume_expr(vol, bgm.get("volume_curve"))
-                if mute_ranges:
-                    cond = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in mute_ranges)
-                    vexpr = f"volume='if(gt({cond},0),0,{base_expr})':eval=frame"
-                else:
-                    vexpr = f"volume='{base_expr}':eval=frame" if bgm.get("volume_curve") else f"volume={vol:.3f}"
-                fade_d = (bgm.get("fade_out_ms") or 0) / 1000.0 or max(0.8, g["fade_out_end_ms"] / 1000.0)
-                fade_d = min(fade_d, total)
-                fi = min((bgm.get("fade_in_ms") or 0) / 1000.0, total)
-                s0 = bgm.get("start_ms", 0) / 1000.0
-                fin = f"afade=t=in:st=0:d={fi:.3f}," if fi > 0 else ""
-                split = "asplit=2[sc][vo]" if bgm.get("duck", True) else "anull[vo]"  # unused asplit output = ffmpeg error
-                fc = (f"[0:a]aresample=48000,aformat=channel_layouts=stereo,{split};"
-                      f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=start={s0:.3f}:end={s0 + total:.3f},asetpts=PTS-STARTPTS,{fin}{vexpr},"
-                      f"afade=t=out:st={max(0.0, total - fade_d):.3f}:d={fade_d:.3f}[bgm];")
-                if bgm.get("duck", True):
-                    fc += (f"[bgm][sc]sidechaincompress=threshold=0.08:ratio=3:attack=20:release=350[bd];"
-                           f"[vo][bd]amix=inputs=2:normalize=0:duration=first,{norm}[aout]")
-                else:
-                    fc += f"[vo][bgm]amix=inputs=2:normalize=0:duration=first,{norm}[aout]"
-                loop = ["-stream_loop", "-1"] if bgm.get("loop", True) else []
+                fade=min(total,(bgm.get('fade_out_ms') or max(800,g['fade_out_end_ms']))/1000)
+                fi=min(total,(bgm.get('fade_in_ms') or 0)/1000)
+                fin=f"afade=t=in:d={fi:.6f}," if fi else ""
+                fc=(f"[0:a]aresample=48000,aformat=channel_layouts=stereo[vo];"
+                    f"[1:a]{fin}afade=t=out:st={total-fade:.6f}:d={fade:.6f}[bed];"
+                    f"[vo][bed]amix=inputs=2:normalize=0:duration=first,{norm}[aout]")
+                loop=["-f","f32le","-ar","48000","-ac","2"]
                 if measure:
                     return base + loop + ["-i", str(bgm_path), "-filter_complex", fc, "-map", "[aout]", "-f", "null", "-"]
                 return base + loop + ["-i", str(bgm_path), "-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]",
@@ -648,7 +616,9 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
                 raise RuntimeError("Two-pass loudness measurement returned no JSON stats.")
             cand = json.loads(jm[-1])
             keys = ("input_i", "input_lra", "input_tp", "input_thresh", "target_offset")
-            if not all(k in cand and str(cand[k]).lstrip("-").replace(".", "", 1).isdigit() for k in keys):
+            if cand.get("input_i")=="-inf":
+                use_norm=False
+            elif not all(k in cand and str(cand[k]).lstrip("-").replace(".", "", 1).isdigit() for k in keys):
                 raise RuntimeError(f"Invalid loudness measurement values: {cand}")
             measured = cand
             print(f"      loudness measured: {cand['input_i']} LUFS -> target {lufs} (two-pass)")
@@ -665,6 +635,8 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
     if abs(res["duration_ms"] / 1000.0 - total) > 1.5:
         print("  warning: output length differs from the plan by more than 1.5 s.")
     if spoken:
+        from timing30 import write_review
+        write_review(out_path,notes)
         if not retimed:
             print(f"  WARNING: no spoken lines remain in {out_path.name} (all clips muted or without speech). "
                   "No transcript file written.")
@@ -674,7 +646,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             print(f"  transcript for this video: {tr_out.name}")
             if retimed:
                 norm_tr=load_transcript(tr_out, res["duration_ms"])
-                cues=caption_chunks(norm_tr, 0, res["duration_ms"], 1.0, cap_cfg.get("max_words", 4))
+                cues=caption_chunks(norm_tr, 0, res["duration_ms"], 1.0, cap_cfg.get("max_words", 4),res["fps"])
                 if cues:
                     sample=" ".join(w for c in cues for w,_ in c["words"])
                     ass_dir=Path(r"C:\Shoby deathless laptop folder"); ass_dir.mkdir(parents=True, exist_ok=True); ass_out=ass_dir / out_path.with_suffix(".ass").name

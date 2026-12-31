@@ -141,23 +141,101 @@ def candidates(transcript,lookup,info):
         yield from sorted(best.values(),key=lambda c:(-c['score'],c['file']))[:12]
 
 
-def match(transcript,total_ms,folder=FOLDER):
-    lookup,info=load_index(folder)
-    wanted=max(1,round(total_ms/2500))
-    # Rank within local time windows. Never fill a quiet period with an unrelated image.
+# Secondary vocabulary only. Strong metadata and phrase matches win.
+TOPICS = """
+pilot airline flying flight airplane aircraft airport jet plane aviation fly cockpit
+travel vacation holiday tourist destination trip suitcase journey passport map
+money salary payment earning income dollar price budget cash coin finance bank wallet
+buy shopping order purchase sale store shop cart retail delivery
+education school college student teacher lesson classroom study book learning exam university
+writing note notebook pen pencil document journal diary
+job employment career employee fired promotion office company business interview workplace
+meeting team teamwork colleague presentation group discussion conference
+programming developer software coding computer laptop keyboard code programmer
+internet online website network browser wifi cloud server computer
+smartphone phone mobile call screen app device notification
+social media post video camera recording film photographer photo
+wrong confusion confused question problem trouble concern worried person
+angry arguing fight frustration angry upset
+relaxed relaxing rest calm meditation peace nature
+stress anxiety fear worried pressure nervous sad sadness upset crying
+happy happiness smile joy laughing laugh fun excited
+sleep tired bed bedroom night dream wake morning alarm
+health sick medicine doctor hospital patient medical illness nurse
+fitness workout training gym exercise sport running athlete
+home house building apartment room furniture family
+car vehicle transport traffic driving road highway truck bus
+nature forest tree mountain landscape outdoor green park garden
+sea water ocean beach wave river lake swimming
+food cooking kitchen eating meal restaurant breakfast dinner chef
+fashion clothes clothing outfit shirt dress uniform wearing
+idea creative inspiration creativity innovation bulb thinking brain
+time delay waiting deadline clock hourglass calendar schedule
+energy electricity battery power charging cable charger
+music song sound microphone audio recording headphones singer
+friend friendship relationship love couple heart people together
+weather rain storm snow sky cloud sunshine sunny wind
+game gaming player console controller gamer
+""".strip().splitlines()
+
+
+def related(transcript,lookup,info):
     from collections import defaultdict
+    from speech28 import prepare
+    links=defaultdict(dict)
+    for f,d in info.items():
+        for term in d['words']:links[term][f]=2
+        for term in d['caption']-AMBIGUOUS:links[term].setdefault(f,.6)
+    topics=defaultdict(set)
+    for line in TOPICS:
+        tags=set(norm(line).split())
+        for term in tags:topics[term].update(tags)
+    for row in prepare(transcript):
+        previous=''
+        for w in row['words']:
+            for token in norm(w['w']).split():
+                before,previous=previous,token
+                if before in ('without','no','not'):continue
+                if token in STOP or len(token)<3:continue
+                scores={}
+                for alt in sorted(topics[token]|{token}):
+                    for f,quality in links.get(alt,{}).items():
+                        if alt!=token and quality<1:continue
+                        if alt==token and (token in AMBIGUOUS or (quality<1 and len(links[alt])>max(3,len(info)*.08))):continue
+                        score=quality+(1 if alt==token else 0)+.2/(1+len(links[alt]))
+                        if score>scores.get(f,(0,''))[0]:scores[f]=(score,alt)
+                for f,(score,alt) in sorted(scores.items(),key=lambda item:-item[1][0])[:20]:
+                    yield dict(t=w['s'],word=token,key=alt,file=f,score=score,via='related')
+
+
+def match(transcript,total_ms,folder=FOLDER):
+    from collections import defaultdict
+    from speech28 import prepare
+    lookup,info=load_index(folder)
+    if not info:raise ValueError('No usable indexed images. Check the folder and image filenames.')
+    transcript=prepare(transcript)
+    wanted=math.ceil(total_ms/5000)
     groups=defaultdict(list)
-    for c in candidates(transcript,lookup,info):
-        if 0<=c['t']<=total_ms-550:groups[c['t']//2500].append(c)
+    for source in (candidates,related):
+        for c in source(transcript,lookup,info):
+            if 0<=c['t']<=total_ms-350:groups[c['t']//5000].append(c)
     picks=[]
     recent={}
-    for bucket,pool in sorted(groups.items()):
-        eligible=[c for c in pool if (not picks or c['t']-picks[-1]['t']>=1400)
-                  and c['t']-recent.get(info[c['file']]['group'],-60000)>=14000]
-        if not eligible:continue
-        eligible.sort(key=lambda c:(-c['score'],c['t'],c['file']))
-        chosen=dict(eligible[0])
-        chosen['others']=[c['file'] for c in eligible[1:] if c['t']==chosen['t'] and c['key']==chosen['key']][:3]
+    for bucket in sorted(groups):
+        pool=groups[bucket]
+        available=[c for c in pool if not picks or c['t']-picks[-1]['t']>=1400]
+        if not available:continue
+        latest=max((c['t'] for c in groups.get(bucket+1,[])),default=total_ms+5000)
+        def rank(c):
+            age=c['t']-recent.get(info[c['file']]['group'],-60000)
+            value=c['score']-max(0,1-age/20000)*6
+            value-=abs(c['t']-bucket*5000-2200)*.00031
+            if latest-c['t']<1400:value-=30
+            return (-value,c['t'],c['file'])
+        available.sort(key=rank)
+        chosen=dict(available[0])
+        chosen['others']=list(dict.fromkeys(c['file'] for c in available
+                              if c['t']==chosen['t'] and c['file']!=chosen['file']))[:5]
         recent[info[chosen['file']]['group']]=chosen['t']
         picks.append(chosen)
     for i,c in enumerate(picks):

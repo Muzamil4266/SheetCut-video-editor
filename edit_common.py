@@ -219,7 +219,7 @@ def _parse_srt(raw):
                 g = m.groups()
                 s = (int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2])) * 1000 + int(g[3].ljust(3, "0"))
                 e = (int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6])) * 1000 + int(g[7].ljust(3, "0"))
-                txt = " ".join(x.strip() for x in lines[i + 1:] if not x.strip().isdigit()).strip()
+                txt = " ".join(x.strip() for x in lines[i + 1:] ).strip()
                 txt = re.sub(r"<[^>]+>", "", txt)
                 if txt:
                     out.append({"s": s, "e": e, "text": txt})
@@ -241,7 +241,8 @@ def load_transcript(path, duration_ms=0, unit="auto"):
     if suf in (".srt", ".vtt"):
         sr = sorted(_parse_srt(raw), key=lambda x: x["s"])
         if not sr: raise ValueError(f"Transcript SRT/VTT has no valid entries: {p}")
-        return sr
+        from speech28 import repair
+        return repair(sr,duration_ms)
 
     objs = []
     if suf == ".jsonl":
@@ -271,11 +272,13 @@ def load_transcript(path, duration_ms=0, unit="auto"):
         s = _num(sv)
         e = _num(ev, s)
         txt = str(tv or "").strip()
-        if s is None or not txt:
-            continue
+        if not txt and isinstance(o.get('words'),list):
+            txt=' '.join(str(w.get('word') or w.get('text') or '') for w in o['words'] if isinstance(w,dict)).strip()
+        if not txt:continue
+        if s is None:raise ValueError(f'Missing transcript start time for {txt[:60]}')
         if ks in ("start_ms", "startMs"):
             hint = "ms"
-        if isinstance(sv, float) and sv != int(sv):
+        if s!=int(s) or e!=int(e):
             ints_only = False
         rows.append((s, e if e is not None else s, txt, o))
         starts.append(s)
@@ -290,6 +293,7 @@ def load_transcript(path, duration_ms=0, unit="auto"):
         if e_ms < s_ms:
             e_ms = s_ms
         item = {"s": s_ms, "e": e_ms, "text": txt}
+        if o.get("estimated"):item["estimated"]=True
         ws = o.get("words")
         if isinstance(ws, list):
             wl = []
@@ -304,13 +308,13 @@ def load_transcript(path, duration_ms=0, unit="auto"):
                     ks_ = 1.0 if wks in ("start_ms", "startMs") else k  # *_ms keys are always ms
                     ke_ = 1.0 if wke in ("end_ms", "endMs") else k
                     wl.append({"s": int(round(ws_ * ks_)), "e": int(round(we_ * ke_)), "w": wt})
-            if ws and not wl:
-                raise ValueError(f"Transcript has 'words' but none has a readable start, end and word: {p}")
+            if ws and not wl:print("WARNING: estimating missing word times")
             if wl:
                 item["words"] = wl
         out.append(item)
     out.sort(key=lambda x: x["s"])
-    return out
+    from speech28 import repair
+    return repair(out,duration_ms)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -557,7 +561,7 @@ def _normalize_global(g, warns):
     f = _num(fps)
     out["fps"] = "source" if (str(fps).lower() == "source" or f is None) else int(clamp(f, 10, 120))
     out["crf"] = int(clamp(_num(g.get("crf"), 18), 10, 30))
-    preset = str(g.get("ffmpeg_preset") or "fast")
+    preset = str(g.get("ffmpeg_preset") or "veryfast")
     if preset not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower"):
         raise ValueError(f"Unknown ffmpeg_preset '{preset}'")
     out["ffmpeg_preset"] = preset
