@@ -685,11 +685,12 @@ def scan_audio(path, has_audio, quiet=False, step_s=0.05, sr=16000):
     win = np.hanning(n).astype(np.float32)
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
     lowm, voxm, him = freqs < 250.0, (freqs >= 300.0) & (freqs <= 3400.0), freqs >= 4000.0
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"]
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-i", str(path), "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"]
     db, cen, flat, low, vox, hi, flux = [], [], [], [], [], [], []
     prev = None
     with tempfile.TemporaryFile() as errf:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+        t0 = time.monotonic()
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errf)
         try:
             while True:
                 raw = read_exact(proc.stdout, n * 2)
@@ -714,6 +715,8 @@ def scan_audio(path, has_audio, quiet=False, step_s=0.05, sr=16000):
                 lm = np.log1p(mag * 40.0)
                 flux.append(0.0 if prev is None else float(np.maximum(lm - prev, 0.0).mean()))
                 prev = lm
+                if not quiet and len(db) % 1200 == 0:
+                    print(f"      audio {len(db) * step_s:.0f}s read, {time.monotonic() - t0:.1f}s elapsed", flush=True)
         finally:
             if proc.stdout:
                 proc.stdout.close()
@@ -741,7 +744,11 @@ def scan_audio(path, has_audio, quiet=False, step_s=0.05, sr=16000):
             on_s.append(float(fl[i] - med))
             last = i
     A["on_t"], A["on_s"] = on_t, on_s
+    if not quiet:
+        print(f"      tempo... {time.monotonic() - t0:.1f}s", flush=True)
     A["tempo"] = estimate_tempo(fl, A["step_ms"], A["db"], A["sil_th"])
+    if not quiet:
+        print(f"      audio done {time.monotonic() - t0:.1f}s", flush=True)
     return A
 
 

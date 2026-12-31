@@ -33,6 +33,8 @@ class SheetCutApp(ctk.CTk):
         self.title("SheetCut Video Editor")
         self.geometry("940x700")
         self.minsize(780, 580)
+        if sys.platform == "win32":
+            self.after(200, lambda: self.state("zoomed"))
 
         # User choices & state
         self.want_music = tk.BooleanVar(value=True)
@@ -74,12 +76,49 @@ class SheetCutApp(ctk.CTk):
         )
         self.header.pack(fill="x", padx=20, pady=(16, 8))
 
-        self.body = ctk.CTkFrame(self, fg_color="transparent")
-        self.body.pack(fill="both", expand=True, padx=20, pady=6)
+        # Navigation bar
+        nav = ctk.CTkFrame(self, fg_color="transparent")
+        nav.pack(side="bottom", fill="x", padx=20, pady=(4, 10))
+
+        self.btn_back = ctk.CTkButton(
+            nav,
+            text="< Back",
+            width=110,
+            fg_color="#333333",
+            hover_color="#444444",
+            command=self.go_back,
+        )
+        self.btn_back.pack(side="left")
+
+        self.btn_next = ctk.CTkButton(
+            nav, text="Next >", width=160, command=self.go_next
+        )
+        self.btn_next.pack(side="right")
+
+
+        self.status = ctk.CTkLabel(
+            self,
+            text="Ready",
+            anchor="w",
+            text_color="#aaaaaa",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        )
+        self.status.pack(side="bottom", fill="x", padx=20, pady=(0, 4))
+
+        # Live log ticker
+        self.log_box = ctk.CTkTextbox(
+            self,
+            height=110,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            fg_color="#121212",
+            text_color="#9cdcfe",
+            state="disabled",
+        )
+        self.log_box.pack(side="bottom", fill="x", padx=20, pady=(0, 4))
 
         # Progress bar + percentage
         prog_frame = ctk.CTkFrame(self, fg_color="transparent")
-        prog_frame.pack(fill="x", padx=20, pady=(6, 4))
+        prog_frame.pack(side="bottom", fill="x", padx=20, pady=(6, 4))
 
         self.progress_bar = ctk.CTkProgressBar(
             prog_frame, height=14, progress_color="#2e7d32"
@@ -96,44 +135,8 @@ class SheetCutApp(ctk.CTk):
         )
         self.progress_lbl.pack(side="right")
 
-        # Live log ticker
-        self.log_box = ctk.CTkTextbox(
-            self,
-            height=84,
-            font=ctk.CTkFont(family="Consolas", size=11),
-            fg_color="#121212",
-            text_color="#9cdcfe",
-            state="disabled",
-        )
-        self.log_box.pack(fill="x", padx=20, pady=(0, 4))
-
-        self.status = ctk.CTkLabel(
-            self,
-            text="Ready",
-            anchor="w",
-            text_color="#aaaaaa",
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-        )
-        self.status.pack(fill="x", padx=20, pady=(0, 4))
-
-        # Navigation bar
-        nav = ctk.CTkFrame(self, fg_color="transparent")
-        nav.pack(fill="x", padx=20, pady=(4, 16))
-
-        self.btn_back = ctk.CTkButton(
-            nav,
-            text="< Back",
-            width=110,
-            fg_color="#333333",
-            hover_color="#444444",
-            command=self.go_back,
-        )
-        self.btn_back.pack(side="left")
-
-        self.btn_next = ctk.CTkButton(
-            nav, text="Next >", width=160, command=self.go_next
-        )
-        self.btn_next.pack(side="right")
+        self.body = ctk.CTkFrame(self, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=20, pady=6)
 
         self.rebuild_steps()
         self.show_step(0)
@@ -271,7 +274,7 @@ class SheetCutApp(ctk.CTk):
             mode_box.pack(fill="x", pady=(4, 10))
             ctk.CTkRadioButton(
                 mode_box,
-                text="Pick video and paste transcript to generate sheet",
+                text="Pick video and paste transcript to generate sheet" if self.want_captions.get() or self.want_images.get() else "Pick video to generate sheet",
                 variable=self.video_mode,
                 value="transcript",
                 command=lambda: self.show_step(self.step_idx),
@@ -291,12 +294,12 @@ class SheetCutApp(ctk.CTk):
                 font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
             ).pack(anchor="w", pady=(6, 4))
             self.existing_sheet_box = ctk.CTkTextbox(
-                self.body, font=ctk.CTkFont(family="Consolas", size=12), border_width=4, border_color="#a855f7", state="normal"
+                self.body, height=60, font=ctk.CTkFont(family="Consolas", size=12), border_width=4, border_color="#a855f7", state="normal"
             )
             self.existing_sheet_box.pack(fill="both", expand=True)
             if self.want_captions.get() or self.want_images.get():
                 ctk.CTkLabel(self.body,text="Original timed transcript for captions or images (JSON, SRT or VTT)").pack(anchor="w")
-                self.transcript_box=ctk.CTkTextbox(self.body,height=90)
+                self.transcript_box=ctk.CTkTextbox(self.body,height=60)
                 self.transcript_box.pack(fill="x")
                 self.transcript_box.insert("1.0",self.transcript_text)
             self.existing_sheet_box._textbox.configure(insertbackground="#ffffff", insertwidth=3)
@@ -312,7 +315,7 @@ class SheetCutApp(ctk.CTk):
                     font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
                 ).pack(anchor="w", pady=(6, 4))
                 self.transcript_box = ctk.CTkTextbox(
-                    self.body, font=ctk.CTkFont(family="Consolas", size=12), border_width=4, border_color="#a855f7", state="normal"
+                    self.body, height=60, font=ctk.CTkFont(family="Consolas", size=12), border_width=4, border_color="#a855f7", state="normal"
                 )
                 self.transcript_box.pack(fill="both", expand=True)
                 self.transcript_box._textbox.configure(insertbackground="#ffffff", insertwidth=3)
@@ -333,7 +336,7 @@ class SheetCutApp(ctk.CTk):
         )
 
         self.sheet_box = ctk.CTkTextbox(
-            self.body, font=ctk.CTkFont(family="Consolas", size=11), border_width=4, border_color="#a855f7", state="normal"
+            self.body, height=60, font=ctk.CTkFont(family="Consolas", size=11), border_width=4, border_color="#a855f7", state="normal"
         )
         self.sheet_box.pack(fill="both", expand=True)
         self.sheet_box.insert("1.0", self.sheet_text)
@@ -347,7 +350,7 @@ class SheetCutApp(ctk.CTk):
         ).pack(anchor="w", pady=(0, 6))
 
         self.plan_box = ctk.CTkTextbox(
-            self.body, font=ctk.CTkFont(family="Consolas", size=12), border_width=4, border_color="#a855f7", state="normal"
+            self.body, height=60, font=ctk.CTkFont(family="Consolas", size=12), border_width=4, border_color="#a855f7", state="normal"
         )
         self.plan_box.pack(fill="both", expand=True)
         if self.editplan_text:
@@ -655,7 +658,13 @@ class SheetCutApp(ctk.CTk):
         if not box or not box.winfo_exists():
             return
         box.configure(state="normal")
-        box.insert("end", text)
+        import time
+        stamp = time.strftime("[%H:%M:%S] ")
+        fresh = box.get("end-2c") in ("", "\n")
+        for i, line in enumerate(text.splitlines(True)):
+            if (i or fresh) and line.strip():
+                line = stamp + line
+            box.insert("end", line)
         box.see("end")
         box.configure(state="disabled")
 
