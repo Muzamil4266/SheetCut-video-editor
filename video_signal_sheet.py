@@ -1,25 +1,7 @@
-#!/usr/bin/env python3
-"""
-video_signal_sheet.py  (v4)  -  turns ANY video into a text "signal sheet" (< ~195 KB) that an AI can read like it watched the video.
-
-    python video_signal_sheet.py VIDEO [TRANSCRIPT] [--music SONG.mp3] [--max-chars 100000] [--save-json]
-    (no arguments = file picker window)
-
-Needs:  pip install opencv-python numpy      and FFmpeg (ffmpeg + ffprobe) on PATH.
-Optional: pip install onnxruntime            + det.onnx (or pp-ocrv6_tiny_det.onnx / pp-ocrv5_mobile_det.onnx)
-                                             + mobilenetv3_small.onnx + imagenet_classes.txt
-Keep it in the same folder as edit_common.py.
-
-What is in the sheet (all pure math, no AI, no internet):
-  header        legend + the exact EDIT-PLAN JSON FORMAT the AI must answer with (read by render_edit_plan.py)
-  overview      1 character per time bucket: loudness / motion / speech  (see the whole video in 3 lines)
-  events        silence ranges, speech pauses, audio hits, loudness peaks, motion peaks, face-present ranges, tempo
-  shots         every shot: cut strength, camera move, light/colour, sharpness, texture, geometry/horizon, palette,
-                subject position (for reframing), faces, audio type, speaking speed, flags (dark/blur/shake/freeze...)
-                + optional keyframe tags (scene / on-screen text) + the transcript lines that happen inside that shot
-Works on: videos with no audio, completely black / blank videos, still images made into video, phone videos with rotation
-metadata, 1-second clips and multi-hour videos (auto sample rate, auto shot merging to stay inside the size cap).
-"""
+"""SheetCut 2.7 signal generator. Run through the GUI or use --help."""
+import os
+import time
+STARTED=time.monotonic()
 import argparse
 import bisect
 import heapq
@@ -39,7 +21,7 @@ from edit_common import PLAN_SPEC_TEXT, fmt_clock, load_transcript, probe_audio,
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 cv2.setNumThreads(1)
 
-VERSION = "v4"
+VERSION = "v4+context2.7"
 FILLER = {"ok", "okay", "yeah", "yes", "no", "uh", "um", "hm", "hmm", "mmm", "ah", "oh", "acha", "haan", "han"}
 
 
@@ -398,6 +380,7 @@ _TAGGER = None
 class KeyframeTagger:
     def __init__(self, base_dir):
         import onnxruntime as ort
+        ort.disable_telemetry_events()
         base_dir = Path(base_dir)
         det_fp = base_dir / 'pp-ocrv6_tiny_det.onnx'
         cls_fp = base_dir / 'mobilenetv3_small.onnx'
@@ -425,15 +408,12 @@ class KeyframeTagger:
         if float(mask.mean()) >= 0.004:
             cy = float(np.where(mask)[0].mean()) / max(1, mask.shape[0])
             out['txt'] = 'top' if cy < 0.33 else ('bot' if cy > 0.66 else 'mid')
-        im = cv2.resize(bgr, (224, 224))
-        x = np.transpose((im[:, :, ::-1].astype(np.float32) / 255.0 - mean) / std, (2, 0, 1))[None, ...]
-        logits = self.cls.run(None, {self.cls.get_inputs()[0].name: x})[0].squeeze()
-        probs = np.exp(logits - logits.max()); probs /= probs.sum()
-        tags = []
-        for idx in np.argsort(probs)[::-1][:2]:
-            if probs[idx] < 0.25: continue
-            tags.append(self.labels[idx].split(',')[0][:14])
-        if tags: out['scene'] = ','.join(tags)
+        from context25 import classify, PLACES
+        probs = classify(self.cls, bgr)
+        idx = int(probs.argmax())
+        place = PLACES.get(self.labels[idx].replace('_',' '))
+        if place and probs[idx] >= .80:
+            out['scene'] = 'possible_' + place.replace(' ','_')
         return out
 
 def tag_keyframe(bgr):
@@ -475,7 +455,7 @@ class FaceFinder:
 # ----------------------------------------------------------------------------------------------------------------
 
 FRAME_KEYS = ["t", "luma", "cont", "sat", "warm", "sharp", "diff", "dx", "dy", "mag", "res", "zin", "zout", "par", "blobs",
-              "mcx", "mcy", "fn", "fcx", "fcy", "fh"]
+              "spin", "mcx", "mcy", "fn", "fcx", "fcy", "fh", "local"]
 
 
 def hsv_hist(hsv):
@@ -484,7 +464,7 @@ def hsv_hist(hsv):
     return h
 
 
-def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces, quiet=False):
+def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces, quiet=False, visual=None):
     pw, ph = proc_size(meta["width"], meta["height"], 320)
     fw, fh = max(80, (pw // 4) * 2), max(46, (ph // 4) * 2)
     fbytes = pw * ph * 3
@@ -493,8 +473,21 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
     if not quiet:
         print(f"[1/3] Video scan {pw}x{ph} @ {sample_fps:.2f} fps  faces={faces.kind}")
 
-    vf = f"fps={sample_fps:.4f},scale={pw}:{ph}:flags=bilinear,format=bgr24"
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path), "-vf", vf, "-an", "-sn", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    vf=f"scale={pw}:{ph}:flags=bilinear,format=bgr24"
+    cmd=["ffmpeg","-hide_banner","-nostdin","-nostats","-filter_threads","1"]
+    if visual is not None:
+        from frame_scan27 import FrameScan, Times
+        visual.full=FrameScan(pw,ph)
+        vf+=",settb=1/1000000,showinfo=checksum=0"
+        cmd+=["-loglevel","info","-xerror"]
+        print("Every-frame C++ scan active. Shot analysis rate above is separate.")
+    else:
+        vf=f"fps={sample_fps:.8f},"+vf
+        cmd+=["-loglevel","error"]
+    cmd+=["-i",str(path),"-map","0:V:0","-vf",vf,"-an","-sn","-f","rawvideo","-pix_fmt","bgr24","-"]
+
+    if visual is not None:
+        cmd[-1:-1] = ["-fps_mode","passthrough"]
 
     rows = {k: [] for k in FRAME_KEYS}
     shots = []  # base shots: {start_i, end_i(excl), start_ms, cut, cont, kf}
@@ -514,15 +507,30 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
 
     total_est = max(1, int(sample_fps * meta["duration_s"]))
     with tempfile.TemporaryFile() as errf:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE if visual is not None else errf)
+        stamps=Times(proc.stderr) if visual is not None else None
+        next_probe=next_shot=0
         idx = 0
+        frame_no = 0
+        local_change = False
         try:
             while True:
                 raw = read_exact(proc.stdout, fbytes)
-                if len(raw) < fbytes:
-                    break
+                if not raw:break
+                if len(raw)!=fbytes:raise RuntimeError("Partial decoded video frame")
                 bgr = np.frombuffer(raw, dtype=np.uint8).reshape((ph, pw, 3))
-                t_ms = int(round(idx * 1000.0 / sample_fps))
+                if visual is not None:
+                    ts=stamps.next()
+                    now=visual.full.push(bgr,ts)
+                    if not frame_no or ts>=next_probe:
+                        visual.probe(bgr,now)
+                        next_probe=round((int(ts*visual.fps/1e6)+1)*1e6/visual.fps)
+                    frame_no+=1
+                    if idx and ts<next_shot:continue
+                    next_shot=round((int(ts*sample_fps/1e6)+1)*1e6/sample_fps)
+                    local_change=visual.changed
+                    visual.changed=False
+                t_ms = now if visual is not None else int(round(idx * 1000.0 / sample_fps))
                 if meta["duration_ms"] > 0:
                     t_ms = min(t_ms, max(0, meta["duration_ms"] - 1))
                 gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -531,7 +539,7 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
                 luma = float(gray.mean())
                 cont = float(gray.std())
                 sat = float(hsv[:, :, 1].mean())
-                bm, _, rm = bgr.mean(axis=(0, 1))
+                bm, _, rm, _ = cv2.mean(bgr)
                 warm = float((rm - bm) / 255.0)
                 sharp = float(cv2.Laplacian(gray, cv2.CV_32F).var())
                 small = cv2.resize(gray, (fw, fh), interpolation=cv2.INTER_AREA)
@@ -547,6 +555,7 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
                 else:
                     diff = float(cv2.absdiff(gray, prev_gray).mean() / 255.0)
                     row["diff"] = diff
+                    row["local"] = float(local_change)
                     corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
                     hdist = max(0.0, min(1.0, 1.0 - corr)) if not math.isnan(corr) else 0.0
                     cut_score = 0.5 * hdist + 0.5 * min(1.0, diff * 2.2)
@@ -559,11 +568,19 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
                         if not hard:
                             cut_score = 0.0
 
+                if visual is not None and getattr(visual,"motion",None) is not None:
+                    visual.motion.update(bgr,t_ms,cut=new_shot and not is_cont)
                 if new_shot:
                     if cur is not None:
                         close_shot(idx)
                     cur = {"start_i": idx, "start_ms": t_ms, "cut": round(cut_score, 2), "cont": is_cont,
                            "best_bgr": bgr.copy(), "best_score": sharp * (1.0 if 25.0 < luma < 240.0 else 0.25)}
+                elif visual is not None and cv2.norm(prev_small,small,cv2.NORM_INF)==0:
+                    # Identical flow inputs need no optical-flow solve.
+                    row.update(dx=0.,dy=0.,mag=0.,res=0.,spin=0.,zin=0.,zout=0.,par=0.,blobs=0.)
+                    sc = sharp * (1.0 if 25.0 < luma < 240.0 else 0.25)
+                    if sc > cur["best_score"]:
+                        cur["best_score"], cur["best_bgr"] = sc, bgr.copy()
                 else:
                     flow = cv2.calcOpticalFlowFarneback(prev_small, small, None, 0.5, 2, 13, 2, 5, 1.1, 0)
                     fx, fy = flow[::2, ::2, 0], flow[::2, ::2, 1]
@@ -583,6 +600,8 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
                     mdx, mdy = float(np.median(fx)), float(np.median(fy))
                     rxf, ryf = fx - mdx, fy - mdy
                     resf = np.hypot(rxf, ryf)
+                    tangent = ryf*ux-rxf*uy
+                    row['spin'] = float(np.median(tangent))
                     rad = rxf * ux + ryf * uy
                     qv = [float(np.median(rad[m])) if np.any(m) else 0.0 for m in qm]
                     rowm = np.mean(np.hypot(fx, fy), axis=1)
@@ -604,7 +623,7 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
                         cur["best_score"], cur["best_bgr"] = sc, bgr.copy()
 
                 if faces.kind != "off" and idx % face_every == 0:
-                    n, cx, cy, hh = faces.detect(bgr, gray)
+                    n, cx, cy, hh = visual.detect(faces,bgr,gray,t_ms,new_shot) if visual else faces.detect(bgr, gray)
                     row["fn"] = float(n)
                     if n:
                         row.update(fcx=cx, fcy=cy, fh=hh)
@@ -619,7 +638,11 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
             if proc.stdout:
                 proc.stdout.close()
             proc.wait()
-        if proc.returncode not in (0, None) and idx == 0:
+        if stamps is not None:
+            stamps.finish(proc.returncode)
+            if not frame_no:raise RuntimeError("No decoded video frames")
+            print(visual.full.summary(),flush=True)
+        if proc.returncode not in (0, None):
             errf.seek(0)
             raise RuntimeError("FFmpeg could not decode the video:\n" + errf.read().decode("utf-8", errors="replace")[-1200:])
     if cur is not None:
@@ -1003,6 +1026,7 @@ def aggregate(arrs, i0, i1, sample_fps, face_ok):
         "luma": nmean(g["luma"]), "cont": nmean(g["cont"]), "sat": nmean(g["sat"]), "warm": nmean(g["warm"]), "sharp": nmean(g["sharp"]),
         "freeze": float(np.mean(g["diff"][~np.isnan(g["diff"])] < 0.004)) if np.any(~np.isnan(g["diff"])) else 0.0,
     }
+    out["local_changes"]=int(np.count_nonzero(g["local"]>0))
     # brightness trend inside the shot (fade in / fade out)
     lu = g["luma"]
     out["fade"] = ""
@@ -1023,9 +1047,9 @@ def aggregate(arrs, i0, i1, sample_fps, face_ok):
         zin, zout = nmean(g["zin"]), nmean(g["zout"])
         foe = "OUT" if zin >= 0.35 else ("IN" if zout >= 0.35 else "N")
         if zin >= 0.45 and gm < 2.2:
-            cam = "ZOOM_IN"
+            cam = "EXPANDING"
         elif zout >= 0.45 and gm < 2.2:
-            cam = "ZOOM_OUT"
+            cam = "CONTRACTING"
         elif gm < 0.45:
             cam = "STAT+ACT" if rm >= 0.65 else "STATIC"
         elif abs(mdx) >= abs(mdy) * 1.15:
@@ -1062,13 +1086,13 @@ def aggregate(arrs, i0, i1, sample_fps, face_ok):
         elif gm < 0.42:
             sig = "STAT"
         elif dom >= 2.2 and 0.6 <= peak_hz <= 2.4:
-            sig = "WALK"
+            sig = "PERIODIC"
         elif par >= 0.45 and foe == "OUT":
-            sig = "DRV"
+            sig = "PARALLAX"
         elif cam in ("PAN_L", "PAN_R"):
             sig = "PAN"
-        elif cam in ("ZOOM_IN", "ZOOM_OUT"):
-            sig = "ZOOM"
+        elif cam in ("EXPANDING", "CONTRACTING"):
+            sig = "RADIAL"
         elif float(np.std(mag)) < 0.65:
             sig = "SMTH"
         else:
@@ -1126,7 +1150,7 @@ def label_shot(s, med_sharp, p25, p75):
         fl.append("BLWN")
     if kf["crushed"] >= 0.28 and L["bright"] != "BLK":
         fl.append("CRSH")
-    if a["freeze"] >= 0.80:
+    if a["freeze"] >= 0.80 and not a.get("local_changes",0):
         fl.append("FRZ")
     if L["sharp"] == "L" and L["bright"] != "BLK":
         fl.append("BLUR")
@@ -1187,8 +1211,8 @@ LEGEND = (
     "Shot line: Sxxx|m:ss.s-m:ss.s|ms0-ms1|cut=<strength 0-1>[,F=flags]|cam=<move>,st=<steadiness 0-1>,act=<subject motion L/M/H>,mc=<motion start/mid/end>\n"
     "  |look=<BLK/DRK/MID/BRT>/l<luma 0-255> c<contrast> s<saturation> t<W warm/C cool/N> sh<sharpness> tx=<SMTH/RECT/RGHT/MOD/FLAT> v=<SKY/TOPB/BOTB/EV> ui=<screen-UI amount> sk=<skin%> fc=<busiest third L/C/R> [sc=<scene tags>] [txt=<top/mid/bot on-screen text>]\n"
     "  |G=lp:<GRID/CONV/HORZ/MIX/NONE>,hz=<horizon 0=top..1=bottom>,vp=(x,y),tilt=<deg, fix with rotate_deg = -tilt>\n"
-    "  |D=p<parallax>,foe=<OUT=moving forward/IN/N>,b<moving blobs>|SIG=<WALK/DRV/SHOCK/PAN/ZOOM/SMTH/HND/STAT>|PAL=<top colours %>|LAY=<zone:colour/texture(area%)>\n"
-    "  |SUBJ=x,y,<face/motion/edge> (0..1, use as crop.x / zoom.x) |FC=<faces>@x,y,h%|A=<VOX/MUS/WIND/NOISE/AMB/QUIET/DEAD>,<dB>,pk,sil<silent%>,h=<audio hit times>|WPM=<words/min>\n"
+    "  |D=p<parallax>,foe=<OUT=expansion/IN=contraction/N, travel or zoom ambiguous>,b<moving blobs>|SIG=<PERIODIC/PARALLAX/SHOCK/PAN/RADIAL/SMTH/HND/STAT>|PAL=<top colours %>|LAY=<zone:colour/texture(area%)>\n"
+    "  |SUBJ=x,y,<face/motion/edge> (0..1, use as crop.x / zoom.x) |FC=<faces>@x,y,h%|A=<VOX/MUS/WIND/NOISE/AMB/QUIET/DEAD> (audio estimate, AMB may contain speech),<dB>,pk,sil<silent%>,h=<audio hit times>|WPM=<words/min>\n"
     "  '  Tms0-ms1 text' lines = what is said inside that shot (ms of the original video). Sentences with only a short pause between them are joined into ONE line, so every line boundary is a real pause = safe cut point. '...' = long speech cut short to fit, '~N more lines omitted' = lines dropped to fit (the time range is still covered).\n"
     "Flags: BLK black, DRK dark, BLWN blown highlights, CRSH crushed blacks, FRZ frozen picture, BLUR soft, SHK shaky, FDIN/FDOUT fade in/out.\n"
     "EVENTS: SIL=silent ranges (safe cut points) | PAUSE=speech gaps | HIT=sharp audio onsets | PEAK=loudest moments | MOT=motion peaks | FACE=ranges with a face.\n"
@@ -1372,7 +1396,7 @@ def shot_line(s, lab, level, wpm):
             g.append(f"tilt={kf['tilt']:+.1f}")
         parts.append("G=" + ",".join(g))
         parts.append(f"D=p{a['par']:.2f},foe={a['foe']},b{a['blobs']}")
-        parts.append("SIG=" + a["sig"] + (f"/{a['peak_hz']:.1f}Hz" if a["sig"] == "WALK" else ""))
+        parts.append("SIG=" + a["sig"] + (f"/{a['peak_hz']:.1f}Hz" if a["sig"] == "PERIODIC" else ""))
         parts.append("PAL=" + kf["pal"])
         if level == 0:
             parts.append("LAY=" + kf["layout"])
@@ -1532,7 +1556,7 @@ def trim_music(txt, cap):
     return t if len(t) <= cap else trim_chars(t, cap) + "\n"
 
 
-def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps, max_chars, min_sil_ms, music_txt=""):
+def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps, max_chars, min_sil_ms, music_txt="", visual=None):
     """
     Builds the sheet and GUARANTEES len(text) <= max_chars for any video length.
     1) try fixed detail tiers with every shot and the whole transcript;
@@ -1597,11 +1621,26 @@ def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps
                            cap, has_tr, bool(music_txt), note)
         return head + overview + ev_cache[ek] + mt + "# SHOTS\n" + "\n".join(blocks) + "\n", len(shots)
 
+    allowance=min(cap//3,max(0,cap-10000))
+    motion=getattr(visual,"motion",None)
+    extra=motion.section(allowance//4) if motion else ""
+    sequence=""
+    if motion:
+        from events24 import episodes
+        sequence=episodes(visual,base,allowance//6)
+    full=getattr(visual,'full',None)
+    scan=full.section(allowance//5) if full else ''
+    evidence = scan+sequence+extra+visual.section(allowance-len(extra)-len(sequence)-len(scan)) if visual else ""
+    evidence+=getattr(visual,"recognition","")
+    room=cap-len(evidence)
+    def finish(txt):
+        before,sep,after=txt.partition("# SHOTS\n")
+        return before+evidence+sep+after
     # 1) fixed tiers: every shot, whole transcript
     for lvl, spm, gap, evl in [(0, "full", 400, 0), (1, "dedupe", 400, 0), (2, "clean", 400, 1), (2, "clean", 900, 2), (3, "clean", 900, 2)]:
         txt, ns = build(n_base, lvl, spm, gap, evl, 1.0, 600, 10240)
-        if len(txt) <= cap:
-            return txt, ns, f"L{lvl}"
+        if len(txt) <= room:
+            return finish(txt), ns, f"L{lvl}"
 
     # 2) shrink everything together; bisect the largest scale that fits
     floor_n = min(n_base, 10)
@@ -1611,6 +1650,9 @@ def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps
         return build(n_t, 2 if sc >= 0.6 else 3, "clean", 900 if sc >= 0.35 else 2000, 2, sc, int(8 + 592 * sc), int(1500 + 8740 * sc), True)
 
     best, ns = attempt(0.0)
+    if len(best)>room:
+        evidence=""
+        room=cap
     if len(best) > cap:
         raise RuntimeError(f"Cannot fit signal sheet into --max-chars {cap} even at minimum detail "
                            f"(got {len(best)} chars). Increase --max-chars.")
@@ -1618,11 +1660,11 @@ def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps
     for _ in range(11):
         mid = (lo + hi) / 2.0
         txt, n2 = attempt(mid)
-        if len(txt) <= cap:
+        if len(txt) <= room:
             best, ns, lo = txt, n2, mid
         else:
             hi = mid
-    return best, ns, f"auto-fit s={lo:.2f}"
+    return finish(best), ns, f"auto-fit s={lo:.2f}"
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -1679,11 +1721,25 @@ def main():
     ap.add_argument("--max-shot", type=float, default=20.0, help="split long shots every N seconds (0 = never)")
     ap.add_argument("--min-silence-ms", type=int, default=0, help="0 = automatic (350 ms, longer for very long videos)")
     ap.add_argument("--transcript-unit", choices=["auto", "ms", "s"], default="auto")
-    ap.add_argument("--max-chars", type=int, default=100000, help="hard ceiling for the sheet size; any video length is auto-fitted under it")
+    ap.add_argument("--max-chars", type=int, default=200000, help="hard ceiling for the sheet size; any video length is auto-fitted under it")
     ap.add_argument("--out", default="", help="output .txt path (default: next to the video)")
     ap.add_argument("--save-json", action="store_true")
+    ap.add_argument("--classic",action="store_true",help="Original scan without native layer")
+    ap.add_argument("--event-fps",type=float,default=0.0,help="Secondary probe fps (all decoded frames still checked in normal mode)")
+    ap.add_argument("--no-ocr",action="store_true",help="Do not read screen text")
+    ap.add_argument("--no-objects",action="store_true",help="Disable object tracking")
+    ap.add_argument("--time-factor",type=float,default=5.0,help="Total target seconds per input second, maximum 5")
     args = ap.parse_args()
+    if os.environ.get("SHEETCUT_NO_OCR")=="1":
+        args.no_ocr=True
+    if os.environ.get("SHEETCUT_NO_OBJECTS")=="1":
+        args.no_objects=True
+    if not 0 < args.time_factor <= 5:
+        ap.error("time factor must be in (0,5]")
+    if not 0 <= args.event_fps <= 60 or not 0 <= args.sample_fps <= 240:
+        ap.error("Expected event FPS in [0,60] and sample FPS in [0,240]")
 
+    started = STARTED
     if args.video:
         vp, tp = Path(args.video), args.transcript
     else:
@@ -1692,12 +1748,23 @@ def main():
             print("No video selected.")
             return
         vp, tp = Path(v), t
+        started=time.monotonic()
     if not vp.exists():
         sys.exit(f"Video not found: {vp}")
 
     meta = probe_video(vp)
     if meta["duration_ms"] <= 0:
         sys.exit("Could not determine the video duration.")
+    # Keep a hard backstop even if a decoder or native operation stalls.
+    # The optional worker has its own earlier timeout and the base sheet
+    # remains usable when only recognition runs out of time.
+    import threading
+    def expired():
+        os.write(2,b"SheetCut time limit reached. Scan stopped before completion.\n")
+        os._exit(124)
+    watchdog=threading.Timer(max(.001,started+meta["duration_s"]*args.time_factor-time.monotonic()),expired)
+    watchdog.daemon=True
+    watchdog.start()
     speech = []
     if tp:
         speech = load_transcript(tp, meta["duration_ms"], args.transcript_unit)
@@ -1707,7 +1774,19 @@ def main():
     script_dir = Path(__file__).resolve().parent
     faces = FaceFinder(script_dir)
     _TAGGER = KeyframeTagger(script_dir)
-    arrs, base, dt_ms = scan_video(vp, meta, sfps, args.threshold, args.min_shot, args.max_shot, faces)
+    visual=None
+    if not args.classic:
+        from temporal_scan import AdaptiveVisual, rate
+        visual=AdaptiveVisual(rate(meta,sfps,args.event_fps))
+        from events24 import MotionEvents
+        visual.motion=MotionEvents()
+    arrs, base, dt_ms = scan_video(vp, meta, sfps, args.threshold, args.min_shot, args.max_shot, faces,visual=visual)
+    if visual:
+        from context25 import flow_events
+        flow_events(arrs,base,visual.motion.add)
+        visual.motion.finish()
+        print(f"Motion event candidates: {len(visual.motion.rows)}")
+        print(f"\nProbes: {visual.probes}, detail frames: {visual.frame_count}, extra burst checks: {visual.bursts}, face calls: {visual.face_calls}, change candidates: {len(visual.events)}")
     print()
     A = scan_audio(vp, meta["has_audio"])
     if tp:
@@ -1717,9 +1796,24 @@ def main():
         print("[3/3] No transcript (visual + audio signals only).")
     min_sil = args.min_silence_ms or (350 if meta["duration_s"] <= 3600 else 500)
     music_txt = ""
-    txt, kept, tier = render_sheet(vp, meta, base, arrs, A, speech, faces.kind, sfps, args.max_chars, min_sil, music_txt)
+    if visual and not (args.no_ocr and args.no_objects):
+        from recognition23 import recognize
+        seconds=meta["duration_s"]*args.time_factor
+        deadline=started+seconds-min(10.,max(.65,seconds*.05))
+        visual.recognition=recognize(vp,meta,not args.no_ocr,not args.no_objects,deadline,
+                                     min(args.max_chars//4,max(0,args.max_chars-14000)),
+                                     cuts=[x["start_ms"] for x in base if not x["cont"]],speech=speech,targets=visual.full.targets())
+    txt, kept, tier = render_sheet(vp, meta, base, arrs, A, speech, faces.kind, sfps, args.max_chars, min_sil, music_txt,visual=visual)
     out = Path(args.out) if args.out else vp.with_name(vp.stem + "_sheet.txt")
-    out.write_text(txt, encoding="utf-8")
+    if out.resolve()==vp.resolve():
+        raise ValueError("Output cannot replace the video")
+    # Only replace the destination with a fully written result.
+    with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",newline="",delete=False,dir=out.parent) as dst:
+        dst.write(txt)
+    os.replace(dst.name,out)
+    watchdog.cancel()
+    elapsed=time.monotonic()-started
+    print(f"Sheet time {elapsed:.2f}s / target {meta['duration_s']*args.time_factor:.2f}s")
     print(f"\nDone: {out}\n  {len(txt)} chars (cap {args.max_chars}) | shots {kept}/{len(base)} | {tier}")
     print("  Paste the whole file into your AI, then tell it how you want the video edited.")
 
@@ -1729,7 +1823,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import os, sys
-    if os.environ.get("SHEETCUT_GUI") != "1":
-        sys.exit("Please start by running sheetcut_gui.py")
     main()

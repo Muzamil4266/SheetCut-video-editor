@@ -1,0 +1,85 @@
+[
+ {
+  "t": 2067,
+  "word": "purchased",
+  "key": "shopping",
+  "via": "purchase",
+  "file": "img_0299.jpg",
+  "score": 10.532479254648987,
+  "others": [
+   "img_0431.jpg",
+   "img_0114.jpg",
+   "img_0157.jpg"
+  ],
+  "duration_ms": 2200
+ },
+ {
+  "t": 13523,
+  "word": "home",
+  "key": "living room",
+  "via": "home",
+  "file": "img_0143.jpg",
+  "score": 14.490410578509472,
+  "others": [
+   "img_0447.jpg",
+   "img_0804.jpg",
+   "img_0145.jpg"
+  ],
+  "duration_ms": 2200
+ },
+ {
+  "t": 29075,
+  "word": "business",
+  "key": "handshake",
+  "via": "business",
+  "file": "img_0042.jpg",
+  "score": 16.95762017654578,
+  "others": [
+   "img_0253.jpg",
+   "img_0254.jpg",
+   "img_0248.jpg"
+  ],
+  "duration_ms": 2200
+ },
+ {
+  "t": 36913,
+  "word": "grew",
+  "key": "graph",
+  "via": "grew",
+  "file": "img_0242.jpg",
+  "score": 13.345711311793186,
+  "others": [
+   "img_0251.jpg",
+   "img_0252.jpg",
+   "img_0007.jpg"
+  ],
+  "duration_ms": 2200
+ },
+ {
+  "t": 45515,
+  "word": "issue",
+  "key": "warning sign",
+  "via": "issue",
+  "file": "img_0013.jpg",
+  "score": 15.457620176545783,
+  "others": [
+   "img_0400.jpg",
+   "img_0454.jpg"
+  ],
+  "duration_ms": 2200
+ },
+ {
+  "t": 57022,
+  "word": "purchase",
+  "key": "shopping",
+  "via": "purchase",
+  "file": "img_0431.jpg",
+  "score": 12.032479254648987,
+  "others": [
+   "img_0261.jpg",
+   "img_0374.jpg",
+   "img_0600.jpg"
+  ],
+  "duration_ms": 2200
+ }
+]

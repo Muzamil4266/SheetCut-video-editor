@@ -11,8 +11,6 @@ from pathlib import Path
 from edit_common import fmt_clock, load_transcript
 
 FOLDER = r"C:\Shoby deathless laptop folder\SheetCut-video-editor\Supporting-images"
-SHOW_MS, MIN_GAP_MS, SECONDS_PER_IMAGE = 1600, 1200, 2.5
-WEIGHT = {"strong": 3.0, "medium": 2.0, "weak": 0.8}
 
 # never trigger a picture (brand names too: "Amazon" must not show a rainforest)
 STOP = set("""a an the and or but if so of to in on at by for from with as is are was were be been being am do does
@@ -22,27 +20,7 @@ would should may might must get got make made go went come true right well somet
 thing time way level amount every each few much many guess like new one two month months year years day days fact
 choice mine choose lot bit end side top look sound life model system amazon ebay apple google""".split())
 
-# abstract words -> something that can be photographed
-STAND_INS = {
-    "purchase": ["shopping", "shopping cart"], "buy": ["shopping", "shopping cart"],
-    "resold": ["shop", "package"], "sell": ["shop", "money"],
-    "profit": ["money", "coin", "cash"], "lucrative": ["money", "cash"], "financially": ["money", "wallet"],
-    "figure": ["money", "cash"], "business": ["office", "handshake"], "grow": ["plant", "graph"],
-    "growing": ["plant", "graph"], "grew": ["plant", "graph"], "obstacle": ["barrier", "wall"],
-    "issue": ["warning sign", "stress"], "nut": ["stress"], "fault": ["stress"],
-    "home": ["house", "living room"], "house": ["home"], "dream": ["cloud", "sleep"],
-    "product": ["box", "package"], "item": ["box", "package"], "delivered": ["delivery", "package"],
-    "delivery": ["package", "truck"], "track": ["map", "checklist"], "transparent": ["glass"],
-    "pajama": ["bed", "bedroom"], "idea": ["light bulb"], "success": ["trophy"],
-}
-
-# figurative words: never match literally, stand-ins still apply
-NEVER_LITERAL = {"figure", "grow", "grew", "growing"}
-
-
 def is_literal(word, before, after):
-    if word in NEVER_LITERAL:
-        return False
     if word == "driving" and after in ("me", "us", "him", "her", "them"):  # "driving me nuts"
         return False
     if word == "track" and before in ("to", "i", "we", "you"):  # "to track my orders"
@@ -51,6 +29,7 @@ def is_literal(word, before, after):
 
 
 def singular(word):
+    if word in ("glasses","news","series","business","this","his","was","has","does","its","yes"):return word
     if len(word) > 3 and word.endswith("ies"):
         return word[:-3] + "y"
     if len(word) > 3 and word.endswith(("ches", "shes", "xes", "sses")):
@@ -61,135 +40,130 @@ def singular(word):
 
 
 def norm(phrase):
-    return " ".join(singular(w) for w in re.findall(r"[a-z]+", phrase.lower()))
-
-
-PHYSICAL = {"noun.animal", "noun.artifact", "noun.food", "noun.plant", "noun.object", "noun.person", "noun.location"}
-TOO_BROAD = set("""entity object whole unit artifact structure device instrumentality container covering
-commodity goods organism person location area region substance matter creation""".split())
-
-
-def parents(word):
-    """taxi -> car. Used only when the library has nothing for the word itself."""
-    from nltk.corpus import wordnet as wn  # missing nltk / WordNet must stop the run
-    synsets = wn.synsets(word, pos=wn.NOUN)
-    if not synsets or synsets[0].lexname() not in PHYSICAL:
-        return []
-    out, syn = [], synsets[0]
-    for _ in range(2):
-        if not syn.hypernyms():
-            break
-        syn = syn.hypernyms()[0]
-        out += [norm(n.replace("_", " ")) for n in syn.lemma_names()[:2]]
-    return [n for n in out if n and n not in TOO_BROAD]
+    return " ".join(singular(w) for w in re.findall(r"[^\W_]+", phrase.casefold()))
 
 
 def load_index(folder):
-    records = json.loads((Path(folder) / "image_index_clean.json").read_text(encoding="utf-8"))
-    blocked_file = Path(folder) / "blocked.txt"  # one filename per line
-    blocked = set(blocked_file.read_text(encoding="utf-8-sig").split()) if blocked_file.exists() else set()
-    lookup = {}  # word -> {file: weight}
-    info = {}
-    for r in records:
-        if not r["usable"] or r["file"] in blocked:
-            continue
-        keys = set()
-        for level, weight in WEIGHT.items():
-            for phrase in r[level]:
-                k = norm(phrase)
-                if not k:
-                    continue
-                keys.add(k)
-                hits = lookup.setdefault(k, {})
-                hits[r["file"]] = max(weight, hits.get(r["file"], 0))
-        words = {w for k in keys for w in k.split()} - STOP
-        info[r["file"]] = {"words": words, "group": r.get("duplicate_of") or r["file"]}
-    return lookup, info
+    root=Path(folder).resolve()
+    def records(name):
+        p=root/name
+        if not p.is_file():return []
+        return json.loads(p.read_text(encoding='utf-8-sig'))
+    clean=records('image_index_clean.json')
+    def optional(name):
+        try:return records(name)
+        except (OSError,ValueError):
+            print('Ignoring unreadable optional metadata',name)
+            return []
+    original={r['file']:r for r in optional('image_index.json') if isinstance(r,dict) and r.get('file')}
+    log={r['file']:r for r in optional('downloads_log.json') if isinstance(r,dict) and r.get('file')}
+    rows=clean if (root/'image_index_clean.json').is_file() else list(original.values())
+    if not rows and not (root/'image_index_clean.json').is_file():
+        raise ValueError('Choose the folder containing image_index_clean.json or image_index.json.')
+    path=root/'blocked.txt'
+    blocked={s.strip().casefold() for s in path.read_text(encoding='utf-8-sig').splitlines()} if path.exists() else set()
+    lookup,info={},{}
+    for r in rows:
+        f=r.get('file','')
+        if not f or Path(f).name!=f or f.casefold() in blocked or not r.get('usable',True):continue
+        if not (root/f).is_file() or (root/f).resolve().parent!=root:continue
+        extra=original.get(f,{})
+        strong=r.get('strong') or r.get('objects') or []
+        caption=norm(r.get('caption') or extra.get('caption') or '')
+        keys={}
+        for labels,weight in [(strong,5),(r.get('medium',[]),2),(r.get('weak',[]),.5),
+                              (extra.get('objects',[]),3),(r.get('tags',[]),.5)]:
+            for phrase in labels or []:
+                k=norm(phrase)
+                if k:keys[k]=max(weight,keys.get(k,0))
+        concept=norm(log.get(f,{}).get('concept',''))
+        if concept and any(concept.replace(' ','')==k.replace(' ','') and v>=3 for k,v in keys.items()):
+            keys[concept]=5
+        for key,value in list(keys.items()):
+            if value>=3 and ' ' in key:keys[key.replace(' ','')]=value
+        for key,value in keys.items():lookup.setdefault(key,{})[f]=value
+        info[f]=dict(words={w for k,v in keys.items() if v>=2 for w in k.split()}-STOP,
+                     caption=set(caption.split())-STOP,group=r.get('duplicate_of') or f)
+    if rows and not info:print("No usable images found in this folder.")
+    return lookup,info
 
 
 def timed_words(seg):
-    """(start_ms, word) pairs. Sentence-level transcripts: times are estimated by word length."""
-    if seg.get("words"):
-        return [(w["s"], w["w"]) for w in seg["words"]]
-    toks = seg["text"].split()
-    total = sum(len(t) + 1 for t in toks) or 1
-    t, out = float(seg["s"]), []
-    for tok in toks:
-        out.append((int(t), tok))
-        t += (seg["e"] - seg["s"]) * (len(tok) + 1) / total
-    return out
+    from speech28 import prepare
+    return [(w['s'],w['w']) for row in prepare([seg]) for w in row['words']]
 
 
-def candidates(transcript, lookup, info):
-    out = []
-    for seg in transcript:
-        context = {norm(w) for w in seg["text"].split()} - STOP - {""}
-        words = [(t, norm(w)) for t, w in timed_words(seg)]
-        for i, (t, word) in enumerate(words):
-            pair = f"{word} {words[i + 1][1]}" if i + 1 < len(words) else ""
-            tries = [(pair, 1.3, "")] if pair in lookup else []
-            if word and word not in STOP:
-                before = words[i - 1][1] if i else ""
-                after = words[i + 1][1] if i + 1 < len(words) else ""
-                if is_literal(word, before, after):
-                    tries.append((word, 1.0, ""))
-                # "purchased" and "purchases" both reach "purchase"
-                for form in (word, word[:-1] if word.endswith("d") else word):
-                    tries += [(norm(a), 0.75, form) for a in STAND_INS.get(form, [])]
-                if word not in lookup and word not in STAND_INS and is_literal(word, before, after):
-                    tries += [(p, 0.5, word) for p in parents(word)]
-            for key, factor, via in tries:
-                hits = lookup.get(key)
-                if not hits:
-                    continue
-                rarity = math.log(1 + len(info) / len(hits))
-                for file, weight in hits.items():
-                    overlap = len(context & info[file]["words"])
-                    tier = 2 if factor == 0.5 else 1 if via else 0  # exact, stand-in, parent
-                    out.append({"t": t, "word": word, "key": key, "via": via, "file": file, "tier": tier,
-                                "score": weight * factor * rarity + 1.5 * overlap})
-    return out
+ALIASES={'plane':['airplane','aircraft'],'aeroplane':['airplane'],'aircraft':['airplane'],
+         'phone':['smartphone','mobile phone'],'smartphone':['phone','mobile phone'],
+         'mobile phone':['smartphone','phone'],'automobile':['car'],'bike':['bicycle'],
+         'bulb':['light bulb'],'lightbulb':['light bulb'],'idea':['light bulb'],
+         'reading':['book'],'money':['cash','coin'],'purchase':['shopping'],
+         'deadline':['hourglass','clock'],'studying':['study','book'],'skyscraper':['city'],
+         'dog':['puppy'],'puppy':['dog'],'computer':['laptop'],'writing':['pencil','notebook']}
+AMBIGUOUS={'light','glass','bank','watch','fire','orange','mouse','note','face','hand','blue','red','white','black','table','paper','work'}
+STOP.update('background wallpaper design style color beautiful close image photo view picture thing front small large'.split())
 
 
-def match(transcript, total_ms, folder=FOLDER):
-    from nltk.corpus import wordnet as wn
-    wn.ensure_loaded()  # fail now, not on the first unknown word
-    lookup, info = load_index(folder)
-    estimated = sum(not seg.get("words") for seg in transcript)
-    if estimated:
-        print(f"note: {estimated} of {len(transcript)} segments have no word-level timestamps; "
-              "word times are estimated by word length.")
-    found = candidates(transcript, lookup, info)
-    count = max(1, round(total_ms / 1000 / SECONDS_PER_IMAGE))
-    slot = total_ms / count
-    picks, used = [], set()
-    for i in range(count):
-        pool = [c for c in found
-                if i * slot <= c["t"] < (i + 1) * slot and c["t"] + SHOW_MS <= total_ms
-                and info[c["file"]]["group"] not in used
-                and all(abs(c["t"] - p["t"]) >= MIN_GAP_MS for p in picks)]
-        mid = (i + 0.5) * slot
-        if pool:
-            pool.sort(key=lambda c: (c["tier"], -(c["score"] - 1.5 * abs(c["t"] - mid) / slot), c["file"]))
-        else:
-            pool = [c for c in found
-                    if c["t"] + SHOW_MS <= total_ms
-                    and info[c["file"]]["group"] not in used
-                    and all(abs(c["t"] - p["t"]) >= MIN_GAP_MS for p in picks)]
-            if not pool:
-                pool = [c for c in found
-                        if c["t"] + SHOW_MS <= total_ms
-                        and all(abs(c["t"] - p["t"]) >= MIN_GAP_MS for p in picks)]
-            if not pool:
-                continue
-            pool.sort(key=lambda c: (abs(c["t"] - mid), c["tier"], -c["score"], c["file"]))
-        best = dict(pool[0])
-        others = [c["file"] for c in pool[1:] if c["word"] == best["word"] and c["file"] != best["file"]]
-        best["others"] = list(dict.fromkeys(others))[:3]
-        best["duration_ms"] = SHOW_MS
-        picks.append(best)
-        used.add(info[best["file"]]["group"])
-    return picks, count
+def candidates(transcript,lookup,info):
+    from speech28 import prepare
+    words=[]
+    for seg in prepare(transcript):
+        for w in seg['words']:
+            for token in norm(w['w']).split():
+                words.append((w['s'],w['e'],token))
+    words.sort(key=lambda x:x[0])
+    for i,(t,_,word) in enumerate(words):
+        context={v for a,b,v in words[max(0,i-7):i+8] if abs(a-t)<=2300}-STOP
+        before=words[i-1][2] if i else ''
+        after=words[i+1][2] if i+1<len(words) else ''
+        if not is_literal(word,before,after):continue
+        if before in ('no','without','not'):continue
+        parts=[]
+        best={}
+        for j in range(i,min(i+4,len(words))):
+            if j>i and (words[j][0]-words[j-1][1]>350 or words[j][0]-t>1400):break
+            parts.append(words[j][2])
+            source=' '.join(parts)
+            if source in STOP or not source:continue
+            for key in [source]+ALIASES.get(source,[]):
+                hits=lookup.get(key,{})
+                for f,weight in hits.items():
+                    data=info[f]
+                    evidence=(context-set(parts)) & data['words']
+                    if weight<2 or (weight<3 or key in AMBIGUOUS) and not evidence:continue
+                    if source!=key and weight<3:continue
+                    score=(weight+2.8*(len(parts)-1)+min(3,len(evidence))*1.8+
+                           .35*len(context & data['caption'])+
+                           .22*math.log(1+len(info)/len(hits))-(1.6 if source!=key else 0))
+                    if score>best.get(f,{}).get('score',0):
+                        best[f]=dict(t=t,word=source,key=key,via=source if source!=key else '',
+                                     file=f,score=score)
+        yield from sorted(best.values(),key=lambda c:(-c['score'],c['file']))[:12]
+
+
+def match(transcript,total_ms,folder=FOLDER):
+    lookup,info=load_index(folder)
+    wanted=max(1,round(total_ms/2500))
+    # Rank within local time windows. Never fill a quiet period with an unrelated image.
+    from collections import defaultdict
+    groups=defaultdict(list)
+    for c in candidates(transcript,lookup,info):
+        if 0<=c['t']<=total_ms-550:groups[c['t']//2500].append(c)
+    picks=[]
+    recent={}
+    for bucket,pool in sorted(groups.items()):
+        eligible=[c for c in pool if (not picks or c['t']-picks[-1]['t']>=1400)
+                  and c['t']-recent.get(info[c['file']]['group'],-60000)>=14000]
+        if not eligible:continue
+        eligible.sort(key=lambda c:(-c['score'],c['t'],c['file']))
+        chosen=dict(eligible[0])
+        chosen['others']=[c['file'] for c in eligible[1:] if c['t']==chosen['t'] and c['key']==chosen['key']][:3]
+        recent[info[chosen['file']]['group']]=chosen['t']
+        picks.append(chosen)
+    for i,c in enumerate(picks):
+        end=picks[i+1]['t']-100 if i+1<len(picks) else total_ms
+        c['duration_ms']=min(2000,end-c['t'])
+    return picks,wanted
 
 
 def main():

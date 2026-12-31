@@ -1,0 +1,20 @@
+SheetCut 2.3 bundled model sources
+Both model files are unmodified. The accompanying Apache License 2.0 is in LICENSE.
+
+nano.onnx
+NanoDet-Plus m 1.5x 416 by the NanoDet contributors, distributed via OpenCV Zoo.
+Original file object_detection_nanodet_2022nov.onnx
+https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_nanodet
+https://github.com/RangiLyu/nanodet
+
+rec.onnx
+PaddleOCR PP-OCRv4 recognizer distributed via RapidOCR.
+Original file rapidocr_onnxruntime/models/ch_PP-OCRv4_rec_infer.onnx
+from rapidocr_onnxruntime 1.4.4
+https://pypi.org/project/rapidocr-onnxruntime/1.4.4/
+https://github.com/PaddlePaddle/PaddleOCR
+https://github.com/RapidAI/RapidOCR
+
+File checksums (SHA-256)
+4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186  nano.onnx
+48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b  rec.onnx

@@ -189,58 +189,15 @@ def pick_font(text_sample, requested):
 
 
 def caption_chunks(transcript, c_start, c_end, speed, max_words):
-    """transcript segments -> word chunks with OUTPUT-time stamps for one clip.
-    Segment-level transcripts have no word times: words are spread over the segment in proportion to their length."""
-    cues = []
-    for seg in transcript:
-        if seg["e"] <= c_start or seg["s"] >= c_end:
-            continue
-        words = []
-        if seg.get("words"):
-            words = [(w["w"], w["s"], w["e"]) for w in seg["words"]]
-        else:
-            toks = seg["text"].split()
-            if not toks:
-                continue
-            total = sum(len(t) + 1 for t in toks)
-            span = max(1, seg["e"] - seg["s"])
-            t = seg["s"]
-            for tok in toks:
-                d = span * (len(tok) + 1) / total
-                words.append((tok, t, t + d))
-                t += d
-        words = [w for w in words if w[2] > c_start and w[1] < c_end]
-        i = 0
-        while i < len(words):
-            grp = [words[i]]
-            while len(grp) < max_words and i + len(grp) < len(words) and not re.search(r"[.!?\u0964]$", grp[-1][0]):
-                grp.append(words[i + len(grp)])
-            i += len(grp)
-            cues.append(grp)
-    out = []
-    for gi, grp in enumerate(cues):
-        s = max(grp[0][1], c_start)
-        e = min(grp[-1][2], c_end)
-        if gi + 1 < len(cues):  # keep the caption until the next one starts if the gap is small (no flicker)
-            nxt = max(cues[gi + 1][0][1], c_start)
-            if 0 <= nxt - e <= 350:
-                e = nxt
-        if e - s < 250:
-            e = min(c_end, s + 250)
-        if e <= s:
-            continue
-        out.append({
-            "s": (s - c_start) / speed, "e": (e - c_start) / speed,
-            "words": [(ass_escape(w[0]), max(1, (min(w[2], c_end) - max(w[1], c_start)) / speed)) for w in grp if ass_escape(w[0])],
-        })
-    return [c for c in out if c["words"]]
+    from speech28 import progressive
+    return progressive(transcript,c_start,c_end,speed,max_words,ass_escape)
 
 
 def build_ass(W, H, caption_cues, cap_cfg, overlays, sample_text):
     base = min(W, H)
     font = pick_font(sample_text, cap_cfg.get("font", "") if cap_cfg else "")
     style = (cap_cfg or {}).get("style", "pop")
-    pos = (cap_cfg or {}).get("position", "bottom")
+    pos = "bottom"
     size = (cap_cfg or {}).get("font_size") or int(round(base * (0.066 if style in ("pop", "karaoke") else 0.052)))
     align = {"bottom": 2, "center": 5, "top": 8}.get(pos, 2)
     margin_v = int(round(H * (0.10 if pos == "bottom" else 0.08 if pos == "top" else 0)))
@@ -263,13 +220,17 @@ def build_ass(W, H, caption_cues, cap_cfg, overlays, sample_text):
     hdr += ["", "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text"]
     ev = []
     for c in caption_cues:
-        if style == "karaoke":
+        who = "SCword" if c.get("progressive") else ""
+        if style == "karaoke" and who:
+            text = " ".join(w for w,_ in c["words"][:-1])
+            text += (" " if text else "") + "{\\kf%d}" % max(1,round((c["e"]-c["s"])/10)) + c["words"][-1][0]
+        elif style == "karaoke":
             text = "".join(f"{{\\kf{max(1, int(round(d / 10)))}}}{w} " for w, d in c["words"]).strip()
         else:
             text = " ".join(w for w, _ in c["words"])
-        if style == "pop":
+        if style == "pop" and (not who or len(c["words"])==1):
             text = "{\\fscx82\\fscy82\\t(0,110,\\fscx100\\fscy100)}" + text
-        ev.append(f"Dialogue: 1,{ass_time(c['s'])},{ass_time(c['e'])},Cap,,0,0,0,,{text}")
+        ev.append(f"Dialogue: 1,{ass_time(c['s'])},{ass_time(c['e'])},Cap,{who},0,0,0,,{text}")
     pos_align = {"bottom": 2, "center": 5, "top": 8}
     for o in overlays:
         al = pos_align.get(o["position"], 8)
@@ -431,8 +392,7 @@ def encode_clip(video, clip, g, ctx, is_last, next_is_dip, tmp, seg_path, transc
     speed = clip["speed"]
 
     # captions + titles for this clip (times relative to the clip, output timeline)
-    cues = []
-    # captions deferred to add_images.py via exported .ass
+    # Captions are applied in the final GUI step via exported .ass
     cues = []
     overlays = clip.get("text_overlays") or []
     ass_name = None
@@ -467,7 +427,7 @@ def unique_path(p):
 
 
 def auto_transcript(video, plan_path):
-    for name in (f"{video.stem}.json", f"{video.stem}.jsonl", f"{video.stem}_transcript.json", f"{video.stem}_timestamps.json", f"{video.stem}.srt"):
+    for name in (f"{video.stem}.transcript.json", f"{video.stem}.json", f"{video.stem}.jsonl", f"{video.stem}_transcript.json", f"{video.stem}_timestamps.json", f"{video.stem}.srt"):
         p = video.with_name(name)
         if p.exists() and (plan_path is None or p.resolve() != Path(plan_path).resolve()):
             return p
@@ -497,12 +457,13 @@ def shifted_transcript(transcript, clip, offset_ms, out_ms):
                 d = (seg["e"] - seg["s"]) * (len(tok) + 1) / total
                 words.append({"w": tok, "s": t, "e": t + d})
                 t += d
-        kept = [w for w in words if a <= (w["s"] + w["e"]) / 2 < b]
+        kept = [w for w in words if a <= (w["s"] + w["e"]) / 2 < b and to_out(w["e"])>to_out(w["s"])]
         if kept:
             row = {"start_ms": to_out(kept[0]["s"]), "end_ms": to_out(kept[-1]["e"]),
                    "text": " ".join(w["w"] for w in kept)}
             if real:
-                row["words"] = [{"word": w["w"], "start": to_out(w["s"]), "end": to_out(w["e"])} for w in kept]
+                row["words"] = [{"word": w["w"], "start_ms": to_out(w["s"]), "end_ms": to_out(w["e"])} for w in kept]
+                if seg.get("estimated"):row["estimated"]=True
             rows.append(row)
     return rows
 
@@ -582,10 +543,13 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
         print("\n(dry run: nothing rendered)")
         return None
 
+    from speech28 import prepare
+    spoken=prepare(spoken,video,meta['has_audio'])
     out_path = unique_path(Path(out_path).resolve() if out_path else video.with_name(video.stem + g["output_suffix"]))
     tmp = Path(tempfile.mkdtemp(prefix="penny_render_", dir=str(tmp_root) if tmp_root else None))
     t0 = time.time()
     try:
+        lengths=[]
         segs, mute_ranges, cursor, retimed = [], [], 0.0, []
         for i, clip in enumerate(clips):
             is_last = i == len(clips) - 1
@@ -597,6 +561,7 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
                 mute_ranges.append((cursor, cursor + out_dur))
             retimed += shifted_transcript(spoken, clip, cursor * 1000.0, out_dur * 1000.0)
             cursor += out_dur
+            lengths.append(out_dur)
             segs.append(seg)
             frac = cursor / max(0.1, total_out)
             el = time.time() - t0
@@ -609,7 +574,9 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             bgm = dict(bgm, start_ms=0, loop=False, volume=1.0)
             bgm_path = str(Path(bgm_path).resolve())
 
-        (tmp / "list.txt").write_text("".join(f"file '{s.name}'\n" for s in segs), encoding="utf-8")
+        # Keep concat offsets on the same frame-rounded clock as audio and transcript.
+        (tmp / "list.txt").write_text("".join(f"file '{seg.name}'\nduration {length:.9f}\n"
+                                               for seg,length in zip(segs,lengths)),encoding="utf-8")
         total = cursor
         lufs = g["normalize_audio_lufs"]
         print("[final] joining clips + audio ...")
@@ -705,14 +672,14 @@ def render(video, plan_raw, transcript_path, music_path, out_path, dry_run, keep
             tr_out = out_path.with_suffix(".transcript.json")
             tr_out.write_text(json.dumps(retimed, ensure_ascii=False, indent=1), encoding="utf-8")
             print(f"  transcript for this video: {tr_out.name}")
-            if True:
+            if retimed:
                 norm_tr=load_transcript(tr_out, res["duration_ms"])
                 cues=caption_chunks(norm_tr, 0, res["duration_ms"], 1.0, cap_cfg.get("max_words", 4))
                 if cues:
                     sample=" ".join(w for c in cues for w,_ in c["words"])
                     ass_dir=Path(r"C:\Shoby deathless laptop folder"); ass_dir.mkdir(parents=True, exist_ok=True); ass_out=ass_dir / out_path.with_suffix(".ass").name
                     ass_out.write_text(build_ass(W, H, cues, cap_cfg, [], sample), encoding="utf-8")
-                    print(f"  captions for overlays: {ass_out.name}")
+                    print(f"ASS ready: {ass_out.resolve()}")
     return out_path
 
 

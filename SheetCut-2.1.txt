@@ -1,0 +1,56 @@
+SheetCut 2.1 — spatial analysis preview
+For Muzamil4266/SheetCut-video-editor at 1a192ae795dd62ab537944a8b4428f5d017d471c.
+
+INSTALL ON WINDOWS x64
+Close SheetCut. Extract this ZIP into your existing project root next to
+sheetcut_gui.py. Only video_signal_sheet.py replaces an existing file.
+Keep your existing Python environment, model files, FFmpeg and ffprobe.
+Run these commands from the project folder in CMD.
+
+python test_spatial.py
+python sheetcut_gui.py
+
+The bundled DLL is compiled from the included C++ file with Zig 0.13
+targeting x86_64-windows-gnu. It uses the C ABI via Python ctypes.
+The Windows binary has been inspected for its exports but not executed on
+Windows. If rebuilding, open x64 Native Tools Command Prompt for VS and run
+build_native.cmd
+Or use a 64-bit MinGW g++ in CMD. No pybind11 installation is required.
+For Linux x64, build locally instead with
+g++ -O3 -shared -fPIC sheetcut_core.cpp -o sheetcut_core.so
+
+TEST ON THE SAME VIDEO
+python video_signal_sheet.py "input.mp4" --classic --out old.txt
+python video_signal_sheet.py "input.mp4" --out new.txt
+Choose a new name for each output you want to keep. For a silent video in
+the GUI leave captions and transcript-driven supporting images off.
+--classic disables spatial analysis and native loading for that CLI run.
+Use --max-chars 100000 to restore the old size ceiling.
+To fully revert, restore video_signal_sheet.py from the original commit.
+
+WHAT CHANGED
+Default 200000 characters, not bytes. No extra model downloads.
+Spatial samples target 8 fps, rounded down to a multiple of the original
+analysis cadence (minimum one multiple). --event-fps 16 increases detail
+and CPU use. This is timestamp sampling, not a guarantee of every frame.
+A single FFmpeg decode feeds the spatial and standard analysis passes.
+The 4x4 and 8x8 change estimates pool a 16x16 colour/difference grid.
+Face inference refreshes during activity, at shot starts, while a face
+was seen, and periodically during quiet periods. Brief faces may be missed.
+The comparison bank holds 128 recent distinct layout signatures.
+The sheet uses a bounded candidate list, time bins, and priority ranking.
+At most about one third of the character budget goes to new event lines.
+Custom very small limits can omit spatial evidence or fail to fit the header.
+
+READING THE SHEET
+The first number in each visual row is original time in milliseconds.
+Tiles are zero based. A region is left,top,width,height in tiles.
+For peak=2,10 the centre is (2.5/16,10.5/16) in normalized coordinates.
+held@375 means similar average colour in that peak tile 375 ms later.
+A trail suggests successive changes of similar colour. It can also be a
+progress bar or animation. Layout similarity does not prove identity.
+A static camera can still show meaningful changes. Look at the event rows.
+Small changes and very brief events can be missed. The algorithm does not
+read text, track persistent objects or infer intent. Treat event names as
+evidence. Avoid inventing an action when the screen contents are uncertain.
+The renderer, GUI, JSON format and original ONNX models are unchanged.

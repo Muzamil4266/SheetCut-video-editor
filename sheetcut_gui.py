@@ -293,13 +293,18 @@ class SheetCutApp(ctk.CTk):
                 self.body, font=ctk.CTkFont(family="Consolas", size=12), border_width=4, border_color="#a855f7", state="normal"
             )
             self.existing_sheet_box.pack(fill="both", expand=True)
+            if self.want_captions.get() or self.want_images.get():
+                ctk.CTkLabel(self.body,text="Original timed transcript for captions or images (JSON, SRT or VTT)").pack(anchor="w")
+                self.transcript_box=ctk.CTkTextbox(self.body,height=90)
+                self.transcript_box.pack(fill="x")
+                self.transcript_box.insert("1.0",self.transcript_text)
             self.existing_sheet_box._textbox.configure(insertbackground="#ffffff", insertwidth=3)
             self.after(80, lambda: self.existing_sheet_box.focus_set() if self.existing_sheet_box and self.existing_sheet_box.winfo_exists() else None)
             if self.sheet_text:
                 self.existing_sheet_box.insert("1.0", self.sheet_text)
             self.btn_next.configure(text="Use Sheet >")
         else:
-            if self.want_captions.get():
+            if self.want_captions.get() or self.want_images.get():
                 ctk.CTkLabel(
                     self.body,
                     text="Paste your transcript JSON (or SRT/VTT) below:",
@@ -450,6 +455,15 @@ class SheetCutApp(ctk.CTk):
             row, text="Pick Folder...", width=120, command=self.pick_images_folder
         ).pack(side="right")
 
+        if self.rendered_video and not Path(self.rendered_video).with_suffix(".transcript.json").exists():
+            def pick_timing():
+                f=filedialog.askopenfilename(filetypes=[("Timed text","*.ass *.json *.jsonl *.vtt *.srt")])
+                if f:
+                    self.image_timing=f
+                    if f.lower().endswith(".ass") and self.want_captions.get():self.ass_path_var.set(f)
+                    self.append_log("Image timing file: "+f,widget=self.img_log)
+            self.image_timing=""
+            ctk.CTkButton(card,text="Pick timing for this video (ASS or transcript)",command=pick_timing).pack(anchor="w",padx=16,pady=6)
         self.img_log = ctk.CTkTextbox(
             self.body,
             font=ctk.CTkFont(family="Consolas", size=11),
@@ -678,6 +692,7 @@ class SheetCutApp(ctk.CTk):
             self.show_step(self.step_idx + 1)
 
         elif name == "video":
+            self.image_timing=""
             vp = self.video_path.get().strip()
             if not vp or not Path(vp).exists():
                 messagebox.showwarning("Missing video", "Please pick a valid video file first.")
@@ -705,20 +720,25 @@ class SheetCutApp(ctk.CTk):
                         "Missing sheet", "Please paste your already generated signal sheet first."
                     )
                     return
+                if self.transcript_box is not None:
+                    self.transcript_text=self.transcript_box.get("1.0","end-1c").strip()
                 self.sheet_text = st
                 self.show_step(self.steps.index("plan") if "plan" in self.steps else self.step_idx + 1)
                 return
-            if self.want_captions.get():
+            if self.want_captions.get() or self.want_images.get():
                 self.transcript_text = self.transcript_box.get("1.0", "end-1c").strip()
                 if not self.transcript_text:
                     messagebox.showwarning(
                         "Missing transcript",
-                        "Please paste your transcript JSON (or uncheck Captions).",
+                        "Paste a timed transcript for captions or supporting images.",
                     )
                     return
             self.set_busy(True, "Generating signal sheet (video_signal_sheet.py)...")
             self.set_progress(1, "Starting signal sheet...")
             threading.Thread(target=self._run_sheet_thread, daemon=True).start()
+
+        elif name == "gen_ass":
+            self.show_step(self.steps.index("ass"))
 
         elif name == "sheet":
             self.sheet_text = self.sheet_box.get("1.0", "end-1c")
@@ -752,6 +772,7 @@ class SheetCutApp(ctk.CTk):
                     messagebox.showwarning("Missing video", "Pick a valid rendered video file.")
                     return
                 self.rendered_video = rv
+                self.ass_path_var.set(str(Path(rv).with_suffix(".ass")) if Path(rv).with_suffix(".ass").is_file() else "")
                 self.images_video = None
                 self.show_step(self.step_idx + 1)
                 return
@@ -799,7 +820,7 @@ class SheetCutApp(ctk.CTk):
     # Background workers
     # ------------------------------------------------------------------
     def _save_transcript_file(self):
-        if not self.want_captions.get() or not self.transcript_text:
+        if not (self.want_captions.get() or self.want_images.get()) or not self.transcript_text:
             return None
         t_clean = self.transcript_text.lstrip("\ufeff \t\r\n")
         ext = (
@@ -824,6 +845,8 @@ class SheetCutApp(ctk.CTk):
             meta = probe_video(vp)
             W, H, dur_ms = meta["width"], meta["height"], meta["duration_ms"]
             tr = load_transcript(tp, dur_ms)
+            from speech28 import prepare
+            tr=prepare(tr,vp,meta["has_audio"])
             cues = caption_chunks(tr, 0, dur_ms, 1.0, 4)
             if not cues:
                 raise RuntimeError("No caption cues could be generated from this transcript.")
@@ -926,6 +949,7 @@ class SheetCutApp(ctk.CTk):
     def _run_render_thread(self):
         try:
             vp = Path(self.video_path.get().strip())
+            generated_ass = None
             plan_file = self.tmp_dir / "editplan.json"
             plan_file.write_text(self.editplan_text, encoding="utf-8")
             tp = self._save_transcript_file()
@@ -965,6 +989,8 @@ class SheetCutApp(ctk.CTk):
                     self.after(0, lambda: self.set_progress(93, "Building music bed..."))
                 elif line.startswith("[final]"):
                     self.after(0, lambda: self.set_progress(95, "Joining clips & normalizing audio..."))
+                if line.startswith("ASS ready: "):
+                    generated_ass = line.split("ASS ready: ",1)[1].strip()
                 if line.startswith("Done: "):
                     out_file = line.split("Done: ", 1)[1].strip()
             proc.wait()
@@ -973,8 +999,8 @@ class SheetCutApp(ctk.CTk):
                 raise RuntimeError("render_edit_plan.py failed. Check the log above.")
 
             self.rendered_video = out_file
-            ass_cand = Path(out_file).with_suffix(".ass")
-            self.rendered_ass = str(ass_cand) if ass_cand.exists() else None
+            self.rendered_ass = generated_ass
+            self.ass_path_var.set(generated_ass or "")
             if not self.want_images.get() and not self.want_captions.get():
                 self.final_video = out_file
 
@@ -1004,6 +1030,16 @@ class SheetCutApp(ctk.CTk):
             tr_cand = rv.with_suffix(".transcript.json")
             if tr_cand.exists():
                 cmd.append(str(tr_cand))
+            elif getattr(self,"image_timing",""):
+                if self.image_timing.lower().endswith(".ass"):
+                    cmd += ["--timing-ass",self.image_timing]
+                else:cmd.append(self.image_timing)
+            elif self.ass_path_var.get().strip():
+                cmd += ["--timing-ass",self.ass_path_var.get().strip()]
+            elif rv.resolve()==Path(self.video_path.get()).resolve() and self.transcript_text:
+                cmd.append(str(self._save_transcript_file()))
+            elif not rv.with_suffix(".ass").exists():
+                raise RuntimeError("Choose a transcript or ASS timed to this rendered video in the images step.")
             cmd += ["--folder", str(folder)]
             # Intentionally do NOT pass --ass here; captions are applied only
             # in the dedicated Apply Captions step if the user picks an .ass file.
@@ -1055,7 +1091,7 @@ class SheetCutApp(ctk.CTk):
             self.after(
                 0,
                 lambda: (
-                    self.set_progress(100, "Supporting images added!"),
+                    self.set_progress(100, "Supporting images added!" if out_file else "No suitable image placement found. Video unchanged."),
                     self.set_busy(False),
                     self.show_step(self.step_idx + 1),
                 ),

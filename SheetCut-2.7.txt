@@ -1,0 +1,38 @@
+SheetCut 2.7 | Every-frame scan | Incremental update for 2.6.1 Windows x64
+
+Close SheetCut. Extract beside sheetcut_gui.py, overwriting matching files.
+Keep all installed 2.6.1 models and DLLs. The new frames27.dll is prebuilt.
+No new Python packages. Use the normal GUI. Requires FFmpeg with showinfo,
+settb and rawvideo support, and ffprobe for tests.
+python -m unittest test_frames27
+python sheetcut_gui.py
+
+Check # EVERY FRAME in the sheet or the Decoded line in the console.
+Decoded = complete raw frames received in presentation order from FFmpeg.
+C++ checks = calls counted independently inside frames27.dll.
+Adjacent pairs = decoded count minus one. Frame zero sets the baseline.
+Use ffprobe -v error -select_streams V:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "video.mp4"
+to independently count decoded frames. The default uses the first non-cover
+video stream. Source frame timestamps come from FFmpeg, including VFR.
+An unmatched timestamp, truncated frame or reported decode failure stops
+the scan. Damaged or undecodable frames cannot be recovered.
+
+The native scan measures adjacent color differences for every pixel in the
+scaled image (long side 320 px), 16x16 tile changes, possible large transitions,
+one-frame reversals and local block motion in textured, changing areas. Motion
+search uses small offsets, so rapid motion and low contrast may be missed.
+The sheet summarizes selected peaks. It does not print every frame.
+Recognition can request extra checks for one-frame reversals, subject to time
+and rate limits. return_checks includes targets coinciding with regular checks.
+Secondary probes, detailed spatial analysis, optical flow, object recognition,
+OCR and pose inference stay adaptive. --event-fps controls secondary probes.
+--classic is the older sampled mode, deliberately outside the normal scan.
+The GUI is unchanged. The imported phone JSON and 200000-character default
+remain supported. The 5x watchdog can stop an expensive scan. Optional
+recognition may be reduced or partial. Check the VISION status.
+
+Optional rebuild, Zig 0.13:
+zig c++ -target x86_64-windows-gnu -O3 -ffreestanding -nostdlib -fno-exceptions -fno-rtti -fno-stack-protector -c frames27.cpp -o frames27.obj
+zig lld-link /dll /noentry /nodefaultlib /out:frames27.dll frames27.obj
+Linux test build:
+g++ -std=c++17 -fPIC -O3 -shared frames27.cpp -o frames27.so

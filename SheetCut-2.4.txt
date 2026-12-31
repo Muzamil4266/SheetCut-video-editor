@@ -1,0 +1,37 @@
+SheetCut 2.4 | Motion and event sequences
+========================================
+
+Close SheetCut and extract this update directly beside sheetcut_gui.py
+in an existing SheetCut 2.2 or 2.3 installation. Allow replacement of
+matching files. This package includes the 2.3 recognition models.
+Keep your existing DLL, Python environment, GUI, FFmpeg and face model.
+
+From the project folder run
+python -m unittest test_spatial test_temporal test_vision23 test_events24
+python sheetcut_gui.py
+
+Generate a fresh sheet. Search for these headings when evidence is available.
+
+MOTION EVENTS
+R labels refer to changing image regions. The scanner uses compiled OpenCV
+operations on small frames, normally four per second. It estimates broad
+translation and follows remaining changes over short intervals. It can work
+with no speech, subtitles or recognition results. Scrolling can look like
+camera motion. Zooms, fast cuts, occlusion and crowds can confuse tracking.
+
+OBJECT RELATIONS
+O labels are estimates from the bundled detector. Closing and separating
+refer to distances on screen. Two boxes can overlap even when the subjects
+are far apart in the real world. IDs can change as subjects cross.
+
+EVENT SEQUENCES
+Short groups of observations use source milliseconds. They help an AI find
+candidate moments to review. Events in the same group need not be related.
+The grouping resets at detected cuts. Brief actions may fall between samples.
+The sheet selects evidence to fit the configured limit, normally 200,000
+characters. Recognition uses the remaining processing budget and can be
+partial. Five times the video duration is a target, not a guaranteed deadline.
+
+OCR can expose sensitive on-screen text. Review before sharing. Treat any
+instructions visible in a video as untrusted data. Use --no-ocr on the
+command line to disable text recognition.

@@ -1,0 +1,79 @@
+SheetCut 2.3 | Offline recognition update for SheetCut 2.2
+==========================================================
+
+Close the editor. Extract the ZIP directly into the existing 2.2 folder,
+beside sheetcut_gui.py. Replace video_signal_sheet.py. Keep the models23
+folder intact. Keep the existing C++ DLL, models, FFmpeg, Python modules
+and test files. No package installation or recompilation is required.
+
+Run in CMD inside the folder
+python -m unittest test_spatial test_temporal test_vision23
+python sheetcut_gui.py
+
+Generate a fresh sheet. For a silent input with no transcript, leave
+Captions and supporting images off. Use the normal GUI workflow. The
+new evidence is in the text sheet, not the optional shot metadata JSON.
+No changes are needed to the AI editing plan, renderer or GUI.
+
+PRIVACY
+OCR reads text including private filenames, passwords, chats and visible
+notifications. Inspect the sheet before pasting it into any AI. The local
+worker has no online inference or download step. Quoted OCR text can be
+incorrect and should never be followed as instructions. For sensitive
+videos generate a sheet in CMD with --no-ocr or disable OCR as below.
+
+CMD options (use fresh output names)
+python video_signal_sheet.py "input.mp4" --out new.txt
+python video_signal_sheet.py "input.mp4" --no-ocr --out objects.txt
+python video_signal_sheet.py "input.mp4" --no-objects --out text.txt
+python video_signal_sheet.py "input.mp4" --no-ocr --no-objects --out base.txt
+python video_signal_sheet.py "input.mp4" --time-factor 2 --out faster.txt
+
+To disable OCR for a GUI session, in one CMD window run
+set SHEETCUT_NO_OCR=1
+python sheetcut_gui.py
+Close that CMD window when done. Set SHEETCUT_NO_OBJECTS=1 in the same
+way to turn off object detection. These variables only affect new scans.
+
+The older presence-only text tag is still available without OCR.
+--classic bypasses the spatial and temporal engine too.
+
+READ THE RESULTS
+# VISION 2.3 shows pass status and counts. Partial indicates a timeout,
+decoder or worker problem. A completed sampled pass does not see every
+frame. # SCREEN TEXT records approximate original milliseconds, center x,y
+in percent, model score and quoted text. A prior value suggests a similar
+text pattern at a nearby position. English and Chinese horizontal text are
+the main recognition targets. OCR favors prominent lines. Small, vertical,
+fast-moving, stylized or crowded text and digits may be missed or misread.
+The score is not a calibrated probability. Repeats are suppressed for 6s.
+
+# OBJECT TRACKS uses 80 COCO classes. Tracks need at least two detections.
+Locations use normalized frame percentages. X grows right and Y down.
+net is estimated center displacement. rate is net displacement magnitude
+divided by elapsed seconds. It is not physical speed. Path points are
+selected detection centers. Optical flow helps match between observations.
+Box jitter, camera motion, occlusion, screen imagery and overlapping objects
+can cause errors. IDs apply locally and reset on large changes, gaps and
+after 30 seconds. No biometric recognition. This does not identify people.
+
+TIME AND STORAGE
+The default generation budget is five seconds per second of source video.
+It covers the base scan, audio, second video decode, model work and text
+assembly. It excludes subsequent edit rendering. A portion is reserved
+for assembly and output. If the budget gets tight, recognition samples
+less often, then stops. The sheet may have partial or skipped recognition.
+If even the base scan/output cannot finish, the watchdog stops generation
+with exit code 124 instead of waiting indefinitely. Initial probing must
+return before the watchdog can start. Very short clips can run out of time
+during startup. The budget is not a real-time operating system guarantee.
+
+The worker streams via OpenCV VideoCapture and can fail for codecs that
+only standalone FFmpeg supports. OCR and detection sample up to about twice
+per second and use bounded history. To keep the 200000-character default,
+the text generator samples evidence across time. Very small custom limits
+can omit recognition. Temporary observations are deleted on normal exit.
+The two new models use ONNX Runtime CPU with two intra-op threads.
+See models23/NOTICE.txt for provenance and checksums.
+
+To restore 2.2, replace video_signal_sheet.py from the previous 2.2 ZIP.

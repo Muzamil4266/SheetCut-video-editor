@@ -1,0 +1,6 @@
+MediaPipe Pose Landmark Full
+Source: Google MediaPipe 0.10.21 Python wheel, mediapipe/modules/pose_landmark/pose_landmark_full.tflite
+Apache License 2.0. See pose261-LICENSE.txt.
+Modified for SheetCut: converted TFLite to ONNX opset 13, NCHW input,
+expanded float16 weights to float32 and pruned unused output branches.
+Only the landmark and pose presence outputs are retained.
