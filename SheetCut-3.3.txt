@@ -1,0 +1,44 @@
+SheetCut 3.3 | Visual action estimates | Windows x64 incremental update
+Base: SheetCut 3.2, commit 3d2c3f1831ee98ef1964737206a0ee12e2f61da3
+
+Exit SheetCut. Extract this ZIP directly into the folder containing
+sheetcut_gui.py. Overwrite the two supplied existing scripts. Keep the
+existing DLLs, models, Python packages and FFmpeg. No new model or runtime.
+Use 64-bit Python. No need to build anything.
+
+In CMD in your project folder:
+python -m unittest test_actions33 test_frames27
+python sheetcut_gui.py
+
+Generate a fresh sheet using normal mode. The header should contain
+v4+actions3.3. Look for VISUAL CHANGES 3.3 and OCR sequence entries.
+A section may be absent if nothing qualifies or space is limited.
+The classic path bypasses native analysis. Enable OCR for confirmations.
+
+Reading the evidence
+- Times are source milliseconds. Preserve the lead-in and result of actions.
+- Every decoded frame still receives its original native check. More detailed
+  motion and region checks run roughly 10 times/second at 30 fps. OCR,
+  object and pose recognition are sampled separately, subject to time budget.
+- R numbers describe short associations of visible selection outlines.
+  They can switch when regions overlap, vanish or change appearance.
+- A marker can be an icon. Motion can come from camera movement or a subject.
+  Colour gain/loss can indicate drawing, transitions or changing lights.
+  Grid lines can be obscured. Do not treat hypotheses as verified actions.
+- Low change can be a reading pause. Check speech and content before cutting.
+- OCR links a small set of English confirmations. A share panel does not
+  establish delivery. Brief, tiny or blurry messages can still be missed.
+- Weak short object tracks may be suppressed even if genuine. Check labels.
+- The sheet is still capped by --max-chars (default 200000). Existing
+  recognition deadline and watchdog remain. Test speed on your own hardware.
+- Review screen text for private data before sending a sheet to an AI.
+
+Implementation
+actions33.dll contains the CPU pixel and connected-component routines.
+OpenCV supplies compiled optical flow, feature analysis, geometry and
+robust fitting. Python associates events and assembles the sheet.
+No GUI, caption, music, supporting image or renderer files are replaced.
+Source included. Optional Windows rebuild in a Visual Studio x64 tools CMD:
+cl /O2 /LD actions33.cpp /Fe:actions33.dll
+Linux testing build:
+g++ -O3 -fPIC -shared actions33.cpp -o actions33.so

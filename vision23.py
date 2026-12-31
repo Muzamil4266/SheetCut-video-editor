@@ -74,7 +74,11 @@ class Reader:
             y1=max(0,int((y-pad)*h/H));y2=min(h,math.ceil((y+b+pad)*h/H))
             boxes.append((b*math.sqrt(a),x1,y1,x2,y2))
         results=[]
-        for _,x,y,r,b in sorted(boxes,reverse=True)[:limit]:
+        ranked=sorted(boxes,reverse=True)
+        # Give short, centred confirmations a chance alongside long lines.
+        nearby=[row for row in ranked[limit:] if abs(row[1]+row[3]-w)<.24*w
+                and row[2]>.55*h and row[3]-row[1]<.65*w]
+        for _,x,y,r,b in ranked[:limit]+nearby[:2]:
             if time.monotonic()>=stop:break
             text,conf=self.line(frame[y:b,x:r])
             if conf>=.80 and len(text)>=2 and any(c.isalnum() for c in text):
@@ -170,6 +174,7 @@ class Tracker:
         tr=self.active.pop(i)
         hits=tr['hits']
         if len(hits)<2:return
+        if tr['label']!='person' and len(hits)<4 and tr['best']<.72:return
         t0,a=hits[0];t1,b=hits[-1]
         dx,dy=center(b)-center(a)
         v=math.hypot(dx,dy)*100000/max(1,t1-t0)
@@ -177,6 +182,10 @@ class Tracker:
                       np.linspace(0,len(hits)-1,min(len(hits),6),dtype=int))
         if tr['label']=='person':
             path+=f" face_matches={tr.get('face_hits',0)}/{len(hits)}"
+        if tr['label']!='person' and tr['best']<.72:
+            path+=' uncertain-label'
+        ratio=np.sqrt(np.prod(b[2:])/max(1e-7,np.prod(a[2:])))
+        if ratio>1.23 or ratio<.81:path+=f" box-scale={ratio:.2f}x"
         self.emit(t0,'object',f"O{i} {tr['label']} {t0}-{t1}ms hits={len(hits)} max={tr['best']:.2f} "
                   f"net=({dx*100:+.1f},{dy*100:+.1f}) rate={v:.1f} path={path}")
 
@@ -229,7 +238,7 @@ class Tracker:
 
 
         self.links.update(t, [(f"O{i}({tr['label']})", tr['hits'][-1][1])
-                              for i,tr in self.active.items() if tr['hits'][-1][0]==t])
+                              for i,tr in self.active.items() if tr['hits'][-1][0]==t and (tr['label']=='person' or tr['best']>=.72)])
 
 
 class TextHistory:
@@ -274,6 +283,8 @@ def worker(config,out):
     shot=None
     context=Context(model('mobilenetv3_small.onnx'),(ROOT/'imagenet_classes.txt').read_text(encoding='utf8').splitlines(),emit) if detector else None
     history=TextHistory()
+    from action_map33 import Outcomes
+    outcomes=Outcomes(emit)
     tracker=Tracker(emit)
     from evidence26 import Events,Views,face_points,refine
     from skeleton261 import Skeleton,Sequences,Interaction,distinct
@@ -346,6 +357,7 @@ def worker(config,out):
         last=gray
         if reader and (pulse or cut or (changed and t-last_ocr>=450) or t-last_ocr>=3200):
             rows=reader.read(frame,stop,limit=max(3,round(9/factor)))
+            outcomes.push(t,rows)
             history.push(t,rows,emit)
             text_dense=len(rows)>=4
             last_ocr=t
@@ -364,7 +376,7 @@ def worker(config,out):
             tracker.update(t,dets,gray)
             if not text_dense and time.monotonic()<stop:
                 tracks={i:(r['label'],r['box'].copy()) for i,r in tracker.active.items()
-                        if r['hits'][-1][0]==t}
+                        if r['hits'][-1][0]==t and (r['label']=='person' or len(r['hits'])>=4 or r['best']>=.75)}
                 people=[(i,b) for i,(label,b) in tracks.items() if label=='person']
                 faces=[]
                 poses={}

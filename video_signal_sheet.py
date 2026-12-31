@@ -1,4 +1,4 @@
-"""SheetCut 2.7 signal generator. Run through the GUI or use --help."""
+"""SheetCut 3.3 signal generator. Run through the GUI or use --help."""
 import os
 import time
 STARTED=time.monotonic()
@@ -21,7 +21,7 @@ from edit_common import PLAN_SPEC_TEXT, fmt_clock, load_transcript, probe_audio,
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 cv2.setNumThreads(1)
 
-VERSION = "v4+context2.7"
+VERSION = "v4+actions3.3"
 FILLER = {"ok", "okay", "yeah", "yes", "no", "uh", "um", "hm", "hmm", "mmm", "ah", "oh", "acha", "haan", "han"}
 
 
@@ -478,9 +478,11 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
     if visual is not None:
         from frame_scan27 import FrameScan, Times
         visual.full=FrameScan(pw,ph)
+        from action_map33 import Actions
+        visual.actions=Actions(pw,ph)
         vf+=",settb=1/1000000,showinfo=checksum=0"
         cmd+=["-loglevel","info","-xerror"]
-        print("Every-frame C++ scan active. Shot analysis rate above is separate.")
+        print("V3.3 action analysis active. Every-frame C++ scan active. Shot analysis rate above is separate.")
     else:
         vf=f"fps={sample_fps:.8f},"+vf
         cmd+=["-loglevel","error"]
@@ -522,6 +524,7 @@ def scan_video(path, meta, sample_fps, threshold, min_shot_s, max_shot_s, faces,
                 if visual is not None:
                     ts=stamps.next()
                     now=visual.full.push(bgr,ts)
+                    visual.actions.push(now,bgr)
                     if not frame_no or ts>=next_probe:
                         visual.probe(bgr,now)
                         next_probe=round((int(ts*visual.fps/1e6)+1)*1e6/visual.fps)
@@ -1629,7 +1632,9 @@ def render_sheet(video_path, meta, base, arrs, A, speech, faces_kind, sample_fps
         from events24 import episodes
         sequence=episodes(visual,base,allowance//6)
     full=getattr(visual,'full',None)
-    scan=full.section(allowance//5) if full else ''
+    mapper=getattr(visual,'actions',None)
+    actions=mapper.section(allowance//4) if mapper else ''
+    scan=actions+(full.section(allowance//5) if full else '')
     evidence = scan+sequence+extra+visual.section(allowance-len(extra)-len(sequence)-len(scan)) if visual else ""
     evidence+=getattr(visual,"recognition","")
     room=cap-len(evidence)
