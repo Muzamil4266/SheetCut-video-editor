@@ -1,4 +1,6 @@
-# SheetCut Video Editor
+#SheetCut
+
+#SheetCut Video Editor
 
 **SheetCut** is an AI-assisted, FFmpeg-powered video editing pipeline with both a modern **CustomTkinter GUI Wizard** and standalone **CLI tools**. Instead of uploading large video files to an AI, SheetCut analyzes your video locally and converts it into a compact, structured text **Signal Sheet** (typically `< 100 KB`). You can feed that sheet into any LLM to generate an edit plan JSON, then let SheetCut automatically render cuts, color grades, audio normalization, background music, supporting B-roll image cards, and burned-in `.ass` captions.
 
